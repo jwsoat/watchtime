@@ -27,7 +27,7 @@ def test_youtube_stats_today_counts_seconds(client, auth_headers, db):
     res = client.get("/stats/youtube/today", headers=auth_headers)
     data = res.json()
     assert data["channels"][0]["channel"] == "mkbhd"
-    assert data["channels"][0]["seconds"] == 120
+    assert data["channels"][0]["seconds"] == 20
 
 
 def test_youtube_stats_today_user_filter(client, auth_headers, db):
@@ -80,8 +80,8 @@ def test_youtube_playlists_groups_by_playlist_id(client, auth_headers, db):
     db.commit()
     res = client.get("/stats/youtube/playlists?window=today", headers=auth_headers)
     playlists = {p["playlist_id"]: p["seconds"] for p in res.json()["playlists"]}
-    assert playlists["PLabc"] == 120
-    assert playlists["PLxyz"] == 60
+    assert playlists["PLabc"] == 20
+    assert playlists["PLxyz"] == 10
     assert None not in playlists
 
 
@@ -95,7 +95,7 @@ def test_youtube_playlists_exclude_passive(client, auth_headers, db):
         headers=auth_headers,
     )
     playlists = {p["playlist_id"]: p["seconds"] for p in res.json()["playlists"]}
-    assert playlists["PLabc"] == 60
+    assert playlists["PLabc"] == 10
 
 
 def test_youtube_stats_today_exclude_passive(client, auth_headers, db):
@@ -106,7 +106,7 @@ def test_youtube_stats_today_exclude_passive(client, auth_headers, db):
     res = client.get("/stats/youtube/today?include_passive=false", headers=auth_headers)
     data = res.json()
     assert data["channels"][0]["channel"] == "a"
-    assert data["channels"][0]["seconds"] == 60  # only the active heartbeat
+    assert data["channels"][0]["seconds"] == 10  # only the active heartbeat
 
 
 def test_youtube_stats_requires_auth(client):

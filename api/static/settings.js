@@ -70,7 +70,7 @@ async function loadCreators() {
     <tr>
       <td>${escapeHtml(g.label)}</td>
       <td>${g.members.map(m => `
-        <span class="platform-badge ${m.platform}" style="margin-right:6px">${PLATFORM_BADGE[m.platform] || m.platform}</span>${escapeHtml(m.channel)}
+        <span class="platform-badge ${escapeHtml(m.platform)}" style="margin-right:6px">${escapeHtml(PLATFORM_BADGE[m.platform] || m.platform)}</span>${escapeHtml(m.channel)}
         <button class="del-btn" data-alias="${m.id}" style="padding:1px 6px;margin:0 10px 4px 4px">×</button>
       `).join("<br>")}</td>
       <td><button class="del-btn" data-group="${g.id}">Delete</button></td>
@@ -105,7 +105,7 @@ async function loadAccounts() {
   }
   tbody.innerHTML = accounts.map(a => {
     const chips = (a.handles || []).map(h => `
-      <span class="platform-badge ${h.platform}" style="margin-right:6px">${PLATFORM_BADGE_ACCOUNT[h.platform] || h.platform}</span>${escapeHtml(h.handle)}
+      <span class="platform-badge ${escapeHtml(h.platform)}" style="margin-right:6px">${escapeHtml(PLATFORM_BADGE_ACCOUNT[h.platform] || h.platform)}</span>${escapeHtml(h.handle)}
       <button class="del-btn" data-handle="${h.id}" title="Remove handle" aria-label="Remove handle" style="padding:1px 6px;margin:0 10px 4px 4px">×</button>
     `).join("<br>");
     return `
@@ -260,7 +260,19 @@ let _allChannels = { twitch: [], youtube: [] };
 async function loadChannelSuggestions() {
   _allChannels = await apiReq("GET", "/stats/channels");
   updateChannelDatalist();
+  updateCreatorDatalist();
 }
+
+function updateCreatorDatalist() {
+  const select = $("input-creator-platform");
+  const dl = $("creator-channel-suggestions");
+  if (!select || !dl) return;
+  dl.innerHTML = (_allChannels[select.value] || [])
+    .map(ch => `<option value="${escapeHtml(ch)}">`)
+    .join("");
+}
+
+$("input-creator-platform").addEventListener("change", updateCreatorDatalist);
 
 function updateChannelDatalist() {
   const platform = $("input-avatar-platform").value;
@@ -281,12 +293,15 @@ async function loadCustomAvatars() {
   }
   tbody.innerHTML = avatars.map(a => `
     <tr>
-      <td><span class="platform-badge ${a.platform}">${a.platform === "twitch" ? "TW" : "YT"}</span></td>
+      <td><span class="platform-badge ${escapeHtml(a.platform)}">${escapeHtml(a.platform === "twitch" ? "TW" : a.platform === "youtube" ? "YT" : a.platform)}</span></td>
       <td>${escapeHtml(a.channel)}</td>
-      <td><img src="/avatars/${a.platform}/${encodeURIComponent(a.channel)}?t=${Date.now()}" style="width:32px;height:32px;border-radius:50%;object-fit:cover;vertical-align:middle" onerror="this.style.display='none'"></td>
-      <td><button class="del-btn" data-platform="${a.platform}" data-channel="${escapeHtml(a.channel)}">Delete</button></td>
+      <td><img src="/avatars/${encodeURIComponent(a.platform)}/${encodeURIComponent(a.channel)}?t=${Date.now()}" style="width:32px;height:32px;border-radius:50%;object-fit:cover;vertical-align:middle"></td>
+      <td><button class="del-btn" data-platform="${escapeHtml(a.platform)}" data-channel="${escapeHtml(a.channel)}">Delete</button></td>
     </tr>
   `).join("");
+  tbody.querySelectorAll("img").forEach(img => {
+    img.addEventListener("error", () => { img.style.display = "none"; }, { once: true });
+  });
   tbody.querySelectorAll(".del-btn").forEach(btn => {
     btn.addEventListener("click", async () => {
       await apiReq("DELETE", `/avatars/${btn.dataset.platform}/${encodeURIComponent(btn.dataset.channel)}`);

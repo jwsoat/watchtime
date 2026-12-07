@@ -30,7 +30,7 @@ def test_today_user_filter_returns_only_that_user(client, auth_headers, db):
     res = client.get("/stats/today?user=user_a", headers=auth_headers)
     channels = [c["channel"] for c in res.json()["channels"]]
     assert channels == ["alice"]
-    assert res.json()["channels"][0]["seconds"] == 120  # 2 heartbeats * 60
+    assert res.json()["channels"][0]["seconds"] == 20  # 2 heartbeats * 10
 
 
 def test_today_user_anonymous_returns_only_null(client, auth_headers, db):
@@ -59,22 +59,22 @@ def test_daily_user_filter(client, auth_headers, db):
     res = client.get("/stats/daily?user=user_a&days=2", headers=auth_headers)
     data = res.json()
     total = sum(d["seconds"] for d in data["days"])
-    assert total == 120  # only user_a's 2 heartbeats counted
+    assert total == 20  # only user_a's 2 heartbeats counted
 
 
 def test_top_channel_user_filter(client, auth_headers, db):
     _seed(db)
     res = client.get("/stats/top_channel?window=today&user=user_a", headers=auth_headers)
-    assert res.json() == {"channel": "alice", "seconds": 120}
+    assert res.json() == {"channel": "alice", "seconds": 20}
 
 
 def test_total_user_filter(client, auth_headers, db):
     _seed(db)
     res = client.get("/stats/total?window=today&user=user_a", headers=auth_headers)
-    assert res.json() == {"window": "today", "seconds": 120}
+    assert res.json() == {"window": "today", "seconds": 20}
 
 
 def test_total_user_anonymous(client, auth_headers, db):
     _seed(db)
     res = client.get("/stats/total?window=today&user=anonymous", headers=auth_headers)
-    assert res.json()["seconds"] == 60  # carol's single heartbeat
+    assert res.json()["seconds"] == 10  # carol's single heartbeat

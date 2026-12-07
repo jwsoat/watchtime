@@ -1,3 +1,13 @@
+function escapeHtml(str) {
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+function stripBrokenImages(root) {
+  root.querySelectorAll("img").forEach((img) => {
+    img.addEventListener("error", () => img.remove(), { once: true });
+  });
+}
+
 const POLL_MS = 10_000;
 const STORAGE_KEY = "watchtime_api_key";
 const ACCOUNT_KEY = "watchtime_merged_account";
@@ -272,20 +282,22 @@ async function updateMerged() {
   rows.slice(0, 40).forEach((row, i) => {
     const rank = i + 1;
     const badges = row.platforms.map(p =>
-      `<span class="platform-badge ${p}">${PLATFORM_BADGE[p] || p.toUpperCase()}</span>`
+      `<span class="platform-badge ${escapeHtml(p)}">${escapeHtml(PLATFORM_BADGE[p] || p)}</span>`
     ).join(" ");
     const primary = row.primary;
     const el = document.createElement("div");
     el.className = "ranked-row";
     el.innerHTML = `
       <div class="rank mono">#${rank}</div>
-      <div class="avatar" style="background:${avatarColor(row.label)}">${row.label[0].toUpperCase()}<img src="/avatars/${primary.platform}/${encodeURIComponent(primary.channel)}" alt="" onerror="this.remove()"></div>
-      <div class="name">${row.label} ${badges}</div>
+      <div class="avatar" style="background:${avatarColor(row.label)}">${escapeHtml(row.label[0].toUpperCase())}<img src="/avatars/${encodeURIComponent(primary.platform)}/${encodeURIComponent(primary.channel)}" alt=""></div>
+      <div class="name">${escapeHtml(row.label)} ${badges}</div>
       <div class="value mono">${fmtDuration(row.seconds)}</div>
       <div class="bar"><span style="width:${(row.seconds / max * 100).toFixed(1)}%"></span></div>
     `;
     (rank <= 20 ? leftRoot : rightRoot).appendChild(el);
   });
+  stripBrokenImages(leftRoot);
+  stripBrokenImages(rightRoot);
 
   if (!rows.length) {
     leftRoot.innerHTML = '<div style="color:var(--muted)">No data yet.</div>';

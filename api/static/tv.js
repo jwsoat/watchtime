@@ -1,3 +1,13 @@
+function escapeHtml(str) {
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+function stripBrokenImages(root) {
+  root.querySelectorAll("img").forEach((img) => {
+    img.addEventListener("error", () => img.remove(), { once: true });
+  });
+}
+
 const STORAGE_KEY = "watchtime_api_key";
 const ACCOUNT_KEY = "watchtime_account";  // shared with /
 const SCOREBOARD_MS = 10_000;
@@ -90,7 +100,11 @@ async function updateScoreboard() {
   $("tv-top").textContent = top.channel ? `${top.channel} — ${fmtDuration(top.seconds)}` : "—";
   if (now && now.channel) {
     $("tv-now").classList.remove("idle");
-    $("tv-now-text").innerHTML = `<span style="color:var(--live)">●</span> ${now.channel}`;
+    $("tv-now-text").textContent = "";
+    const dot = document.createElement("span");
+    dot.style.color = "var(--live)";
+    dot.textContent = "● ";
+    $("tv-now-text").append(dot, document.createTextNode(now.channel));
   } else {
     $("tv-now").classList.add("idle");
     $("tv-now-text").textContent = "IDLE";
@@ -128,21 +142,22 @@ function renderRankedList(rootId, items, valueFn, labelFn, kind = "channel") {
   items.forEach((it, i) => {
     const seconds = valueFn(it);
     const label = labelFn(it);
-    const initial = label[0].toUpperCase();
+    const initial = escapeHtml(label[0].toUpperCase());
     const avatarInner = kind === "channel"
-      ? `${initial}<img src="https://unavatar.io/twitch/${encodeURIComponent(label)}" alt="" loading="lazy" onerror="this.remove()">`
+      ? `${initial}<img src="https://unavatar.io/twitch/${encodeURIComponent(label)}" alt="" loading="lazy">`
       : initial;
     const row = document.createElement("div");
     row.className = "ranked-row";
     row.innerHTML = `
       <div class="rank mono">#${i + 1}</div>
       <div class="avatar" style="background:${avatarColor(label)}">${avatarInner}</div>
-      <div class="name">${label}</div>
+      <div class="name">${escapeHtml(label)}</div>
       <div class="value mono">${fmtDuration(seconds)}</div>
       <div class="bar"><span style="width:${(seconds / max * 100).toFixed(1)}%"></span></div>
     `;
     root.appendChild(row);
   });
+  stripBrokenImages(root);
   if (items.length === 0) {
     root.innerHTML = '<div style="color:var(--muted);font-size:24px;">No data yet.</div>';
   }

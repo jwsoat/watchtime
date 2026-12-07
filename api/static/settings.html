@@ -260,9 +260,18 @@
       <h2>Creator links</h2>
       <p style="color:var(--muted); font-size:13px; margin:8px 0 16px">
         Link the same creator's channels across platforms (Twitch, YouTube, X,
-        Facebook, Instagram, Plex) under one name. Watching that creator on any
-        platform rolls up into a single combined row on the merged dashboard.
-        Add each platform's channel using the same creator name.
+        Facebook, Instagram, TikTok, Plex, Android) under one name. Watching
+        that creator on any linked platform rolls up into a single combined
+        row on the merged dashboard. Add each platform's channel using the
+        same creator name.
+      </p>
+      <p style="color:var(--muted); font-size:13px; margin:0 0 16px">
+        Android heartbeats are stored as platform <code>mobile-android</code>.
+        The channel is the app's display name (for example <code>youtube</code>
+        or <code>tiktok</code>) when the phone is counting app usage, or the
+        creator from the media notification when one is playing. A YouTube
+        creator name is saved as that channel's @handle when a YouTube API key
+        is configured. Link the channel value, not the Android package name.
       </p>
       <table>
         <thead>
@@ -284,8 +293,10 @@
           <option value="instagram">Instagram</option>
           <option value="plex">Plex</option>
           <option value="tiktok">TikTok</option>
+          <option value="mobile-android">Android</option>
         </select>
-        <input id="input-creator-channel" type="text" placeholder="Channel handle" autocomplete="off" style="flex:1;min-width:120px">
+        <input id="input-creator-channel" type="text" placeholder="Channel, app, or creator" list="creator-channel-suggestions" autocomplete="off" style="flex:1;min-width:120px">
+        <datalist id="creator-channel-suggestions"></datalist>
         <button type="submit">Add channel</button>
       </form>
       <div id="creator-status" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>

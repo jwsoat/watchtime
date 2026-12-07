@@ -16,27 +16,76 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Header, HTTPException, Depends, Query, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 API_KEY = os.environ["API_KEY"]
 DB_PATH = os.environ.get("DB_PATH", "/data/watchtime.db")
-HEARTBEAT_INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL_SECONDS", "60"))
+HEARTBEAT_INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL_SECONDS", "10"))
+# 0 keeps every raw heartbeat. A positive value is how many days of raw rows
+# to keep; older rows are rolled into daily summaries before deletion so
+# dashboard totals stay the same.
+HEARTBEAT_RAW_RETENTION_DAYS = int(os.environ.get("HEARTBEAT_RAW_RETENTION_DAYS", "0"))
+MAX_HEARTBEAT_BATCH = 5000
+MAX_AVATAR_BYTES = 2 * 1024 * 1024
+MAX_IMPORT_BYTES = 256 * 1024 * 1024
+MAX_REQUEST_BYTES = 256 * 1024 * 1024
+_HEARTBEAT_PATHS = {"/heartbeat", "/heartbeats", "/youtube/heartbeats", "/media/heartbeats"}
+_MAX_HEARTBEAT_BODY = 8 * 1024 * 1024
+SQLITE_TIMEOUT_S = 30
+SQLITE_BUSY_MS = 30000
 
 # Additional "generic" video sources stored in one table with a platform
-# discriminator. X/Twitter, Facebook and Instagram are tracked by the browser
-# extension; Plex is tracked server-side by polling a Plex Media Server;
-# mobile-android is tracked by a Tasker automation on the phone (channel =
-# foreground app name).
+# discriminator. X/Twitter, Facebook, Instagram and TikTok are tracked by the
+# browser extension; Plex is tracked server-side by polling a Plex Media
+# Server; mobile-android is the phone app (channel = foreground app name, or
+# the media-notification creator when one is available).
 MEDIA_PLATFORMS = {"x", "facebook", "instagram", "plex", "tiktok", "mobile-android"}
 
-app = FastAPI(title="Twitch Watch Time API", version="0.1.0")
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data: https://unavatar.io; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self'"
+)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    import plex_poller
+    import home_assistant_poller
+    plex_poller.start(DB_PATH, HEARTBEAT_INTERVAL)
+    home_assistant_poller.start(DB_PATH, HEARTBEAT_INTERVAL)
+    print("[watchtime] Plex poller thread running (idle until configured)")
+    print("[watchtime] Home Assistant poller thread running (idle until configured)")
+    stop = threading.Event()
+
+    def _retention_loop():
+        while not stop.is_set():
+            try:
+                prune_old_heartbeats()
+            except Exception as err:  # noqa: BLE001 — keep the loop alive
+                print(f"[watchtime] heartbeat retention failed: {err}")
+            stop.wait(6 * 3600)
+
+    threading.Thread(target=_retention_loop, name="heartbeat-retention", daemon=True).start()
+    yield
+    stop.set()
+
+
+app = FastAPI(title="Twitch Watch Time API", version="0.1.0", lifespan=_lifespan)
 
 # Allow extension origins. Manifest V3 extensions send Origin like
 # chrome-extension://<id>. We allow all here because this is a single-user
@@ -47,6 +96,23 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _limit_body_and_set_csp(request: Request, call_next):
+    raw_len = request.headers.get("content-length")
+    if raw_len:
+        try:
+            size = int(raw_len)
+        except ValueError:
+            size = 0
+        limit = _MAX_HEARTBEAT_BODY if request.url.path in _HEARTBEAT_PATHS else MAX_REQUEST_BYTES
+        if size > limit:
+            return JSONResponse({"detail": "request too large"}, status_code=413)
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
@@ -133,7 +199,13 @@ def settings_page():
 # ---------- DB ----------
 
 # All platforms that can participate in cross-platform creator linking.
-ALL_PLATFORMS = ("twitch", "youtube", "x", "facebook", "instagram", "plex", "tiktok")
+# mobile-android channels are the app display name (usage) or the creator
+# taken from the phone's media notification (resolved to a YouTube handle
+# at ingest when a YouTube API key is configured).
+ALL_PLATFORMS = (
+    "twitch", "youtube", "x", "facebook", "instagram", "plex", "tiktok", "mobile-android",
+)
+_CREATOR_PLATFORM_PATTERN = "^(" + "|".join(ALL_PLATFORMS) + ")$"
 
 
 def _ensure_platform_checks(conn):
@@ -188,53 +260,102 @@ def _ensure_platform_checks(conn):
             conn.execute(idx)
 
 
+def _table_exists(conn, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _seed_once(conn, flag: str, count_sql: str, seed_fn):
+    """Run seed_fn only on a database that has never been seeded and has no
+    watch history. An existing install gets the flag and nothing else, so
+    groups or mappings the user already deleted are not recreated."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    if conn.execute("SELECT 1 FROM app_meta WHERE key = ?", (flag,)).fetchone():
+        return
+    existing = conn.execute(count_sql).fetchone()[0]
+    watched = 0
+    for table in ("heartbeats", "youtube_heartbeats", "media_heartbeats", "user_accounts"):
+        if _table_exists(conn, table):
+            watched += conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    if existing or watched:
+        conn.execute("INSERT INTO app_meta (key, value) VALUES (?, '1')", (flag,))
+        return
+    seed_fn(conn)
+    conn.execute("INSERT INTO app_meta (key, value) VALUES (?, '1')", (flag,))
+
+
 def migrate_db(conn):
     """Idempotent column additions and other schema migrations."""
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(heartbeats)")}
-    if "twitch_user" not in cols:
-        conn.execute("ALTER TABLE heartbeats ADD COLUMN twitch_user TEXT")
-    acct_cols = {row[1] for row in conn.execute("PRAGMA table_info(user_accounts)")}
-    if "twitch_user" in acct_cols:
-        for col in ("x_user", "facebook_user", "instagram_user", "plex_user"):
-            if col not in acct_cols:
-                conn.execute(f"ALTER TABLE user_accounts ADD COLUMN {col} TEXT")
-        _migrate_account_handles_to_table(conn)
-    media_cols = {row[1] for row in conn.execute("PRAGMA table_info(media_heartbeats)")}
-    if "display_name" not in media_cols:
-        conn.execute("ALTER TABLE media_heartbeats ADD COLUMN display_name TEXT")
-    yt_cols = {row[1] for row in conn.execute("PRAGMA table_info(youtube_heartbeats)")}
-    if "is_shorts" not in yt_cols:
-        conn.execute("ALTER TABLE youtube_heartbeats ADD COLUMN is_shorts INTEGER NOT NULL DEFAULT 0")
-    # One-time seed of plex_config from legacy env vars when present.
-    cur = conn.execute("SELECT base_url, token FROM plex_config WHERE id = 1").fetchone()
-    if cur and not cur[0] and not cur[1]:
-        env_url = os.environ.get("PLEX_BASE_URL")
-        env_token = os.environ.get("PLEX_TOKEN")
-        if env_url and env_token:
-            studio = 1 if str(os.environ.get("PLEX_CHANNEL_FROM_STUDIO", "")).lower() in ("1", "true", "yes", "on") else 0
+    if _table_exists(conn, "heartbeats"):
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(heartbeats)")}
+        if "twitch_user" not in cols:
+            conn.execute("ALTER TABLE heartbeats ADD COLUMN twitch_user TEXT")
+    if _table_exists(conn, "user_accounts"):
+        acct_cols = {row[1] for row in conn.execute("PRAGMA table_info(user_accounts)")}
+        if "twitch_user" in acct_cols:
+            for col in ("x_user", "facebook_user", "instagram_user", "plex_user"):
+                if col not in acct_cols:
+                    conn.execute(f"ALTER TABLE user_accounts ADD COLUMN {col} TEXT")
+            _migrate_account_handles_to_table(conn)
+    if _table_exists(conn, "media_heartbeats"):
+        media_cols = {row[1] for row in conn.execute("PRAGMA table_info(media_heartbeats)")}
+        if media_cols and "display_name" not in media_cols:
+            conn.execute("ALTER TABLE media_heartbeats ADD COLUMN display_name TEXT")
+    if _table_exists(conn, "youtube_heartbeats"):
+        yt_cols = {row[1] for row in conn.execute("PRAGMA table_info(youtube_heartbeats)")}
+        if yt_cols and "is_shorts" not in yt_cols:
             conn.execute(
-                "UPDATE plex_config SET base_url = ?, token = ?, channel_from_studio = ? WHERE id = 1",
-                (env_url, env_token, studio),
+                "ALTER TABLE youtube_heartbeats ADD COLUMN is_shorts INTEGER NOT NULL DEFAULT 0"
             )
+    # One-time seed of plex_config from legacy env vars when present.
+    if _table_exists(conn, "plex_config"):
+        cur = conn.execute("SELECT base_url, token FROM plex_config WHERE id = 1").fetchone()
+        if cur and not cur[0] and not cur[1]:
+            env_url = os.environ.get("PLEX_BASE_URL")
+            env_token = os.environ.get("PLEX_TOKEN")
+            if env_url and env_token:
+                studio = 1 if str(os.environ.get("PLEX_CHANNEL_FROM_STUDIO", "")).lower() in ("1", "true", "yes", "on") else 0
+                conn.execute(
+                    "UPDATE plex_config SET base_url = ?, token = ?, channel_from_studio = ? WHERE id = 1",
+                    (env_url, env_token, studio),
+                )
     # home_assistant_config gained api_key (YouTube Data API key used by the
     # HA poller to resolve display names to @handles).
-    ha_cols = {row[1] for row in conn.execute("PRAGMA table_info(home_assistant_config)")}
-    if "api_key" not in ha_cols:
-        conn.execute("ALTER TABLE home_assistant_config ADD COLUMN api_key TEXT")
-    # One-time seed of home_assistant_config from env vars when present.
-    cur = conn.execute("SELECT base_url, token FROM home_assistant_config WHERE id = 1").fetchone()
-    if cur and not cur[0] and not cur[1]:
-        env_url = os.environ.get("HA_BASE_URL")
-        env_token = os.environ.get("HA_TOKEN")
-        if env_url and env_token:
-            conn.execute(
-                "UPDATE home_assistant_config SET base_url = ?, token = ? WHERE id = 1",
-                (env_url, env_token),
-            )
-    _ensure_platform_checks(conn)
-    _seed_default_ha_entity_users(conn)
-    _migrate_channel_links_to_creators(conn)
-    _seed_default_creators(conn)
+    if _table_exists(conn, "home_assistant_config"):
+        ha_cols = {row[1] for row in conn.execute("PRAGMA table_info(home_assistant_config)")}
+        if "api_key" not in ha_cols:
+            conn.execute("ALTER TABLE home_assistant_config ADD COLUMN api_key TEXT")
+        # One-time seed of home_assistant_config from env vars when present.
+        cur = conn.execute("SELECT base_url, token FROM home_assistant_config WHERE id = 1").fetchone()
+        if cur and not cur[0] and not cur[1]:
+            env_url = os.environ.get("HA_BASE_URL")
+            env_token = os.environ.get("HA_TOKEN")
+            if env_url and env_token:
+                conn.execute(
+                    "UPDATE home_assistant_config SET base_url = ?, token = ? WHERE id = 1",
+                    (env_url, env_token),
+                )
+    if _table_exists(conn, "media_heartbeats") and _table_exists(conn, "creator_aliases"):
+        _ensure_platform_checks(conn)
+    if _table_exists(conn, "channel_links") and _table_exists(conn, "creator_aliases"):
+        _migrate_channel_links_to_creators(conn)
+    if _table_exists(conn, "home_assistant_entity_users"):
+        _seed_once(
+            conn, "ha_entity_users_seeded",
+            "SELECT COUNT(*) FROM home_assistant_entity_users",
+            _seed_default_ha_entity_users,
+        )
+    if _table_exists(conn, "creator_groups") and _table_exists(conn, "creator_aliases"):
+        _seed_once(
+            conn, "creator_groups_seeded",
+            "SELECT COUNT(*) FROM creator_groups",
+            _seed_default_creators,
+        )
 
 
 DEFAULT_CREATOR_GROUPS = [
@@ -344,9 +465,11 @@ DEFAULT_HA_ENTITY_USERS = [
 
 
 def _seed_default_ha_entity_users(conn):
-    """Seed baked-in HA entity → YouTube user mappings. Idempotent via
-    INSERT OR IGNORE, so user-added rows are preserved. Consistent with
-    _seed_default_creators: deleted defaults reappear on next boot."""
+    """Insert baked-in HA entity → YouTube user mappings.
+
+    INSERT OR IGNORE, so calling it directly is idempotent and won't clobber
+    a mapping the user edited. Startup goes through `_seed_once`, which runs
+    this only on an empty database — a deleted mapping stays deleted."""
     for entity_id, youtube_user in DEFAULT_HA_ENTITY_USERS:
         conn.execute(
             "INSERT OR IGNORE INTO home_assistant_entity_users "
@@ -415,8 +538,9 @@ def _migrate_account_handles_to_table(conn):
 
 
 def _seed_default_creators(conn):
-    """Seed baked-in creator groups on every boot. Idempotent: reuses groups
-    by label, skips aliases already linked to any creator."""
+    """Insert baked-in creator groups. Aliases already linked are skipped.
+    Startup goes through `_seed_once`, so this does not run again after the
+    first boot and deleted groups stay deleted."""
     for label, aliases in DEFAULT_CREATOR_GROUPS:
         row = conn.execute(
             "SELECT id FROM creator_groups WHERE label = ?", (label,)
@@ -480,9 +604,7 @@ def _create_creator_group(conn, desired_label):
             suffix += 1
 
 
-def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
+def _init_schema(conn):
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS heartbeats (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -588,16 +710,74 @@ def init_db():
                 UNIQUE(platform, handle)
             );
             CREATE INDEX IF NOT EXISTS idx_uah_account ON user_account_handles(account_id);
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS heartbeat_daily (
+                day       TEXT    NOT NULL,
+                day_start INTEGER NOT NULL,
+                channel   TEXT    NOT NULL,
+                state     TEXT    NOT NULL,
+                user_key  TEXT    NOT NULL,
+                category  TEXT    NOT NULL,
+                n         INTEGER NOT NULL,
+                PRIMARY KEY (day, channel, state, user_key, category)
+            );
+            CREATE INDEX IF NOT EXISTS idx_heartbeat_daily_start
+                ON heartbeat_daily(day_start);
+            CREATE TABLE IF NOT EXISTS youtube_heartbeat_daily (
+                day       TEXT    NOT NULL,
+                day_start INTEGER NOT NULL,
+                channel   TEXT    NOT NULL,
+                state     TEXT    NOT NULL,
+                user_key  TEXT    NOT NULL,
+                n         INTEGER NOT NULL,
+                PRIMARY KEY (day, channel, state, user_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_yt_daily_start
+                ON youtube_heartbeat_daily(day_start);
+            CREATE TABLE IF NOT EXISTS media_heartbeat_daily (
+                day       TEXT    NOT NULL,
+                day_start INTEGER NOT NULL,
+                platform  TEXT    NOT NULL,
+                channel   TEXT    NOT NULL,
+                state     TEXT    NOT NULL,
+                user_key  TEXT    NOT NULL,
+                n         INTEGER NOT NULL,
+                PRIMARY KEY (day, platform, channel, state, user_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_daily_start
+                ON media_heartbeat_daily(day_start, platform);
         """)
         migrate_db(conn)
         conn.commit()
 
 
+def _configure_sqlite(conn):
+    """WAL lets the API and the poller threads write together. busy_timeout
+    is per connection, so every connection has to set it."""
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_MS}")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH, timeout=SQLITE_TIMEOUT_S)
+    try:
+        conn.row_factory = sqlite3.Row
+        _configure_sqlite(conn)
+        _init_schema(conn)
+    finally:
+        conn.close()
+
+
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=SQLITE_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
+    _configure_sqlite(conn)
     try:
         yield conn
         conn.commit()
@@ -629,7 +809,7 @@ class Heartbeat(BaseModel):
 
 
 class HeartbeatBatch(BaseModel):
-    heartbeats: list[Heartbeat]
+    heartbeats: list[Heartbeat] = Field(..., max_length=MAX_HEARTBEAT_BATCH)
 
 
 class YoutubeHeartbeat(BaseModel):
@@ -646,7 +826,7 @@ class YoutubeHeartbeat(BaseModel):
 
 
 class YoutubeHeartbeatBatch(BaseModel):
-    heartbeats: list[YoutubeHeartbeat]
+    heartbeats: list[YoutubeHeartbeat] = Field(..., max_length=MAX_HEARTBEAT_BATCH)
 
 
 class MediaHeartbeat(BaseModel):
@@ -663,7 +843,7 @@ class MediaHeartbeat(BaseModel):
 
 
 class MediaHeartbeatBatch(BaseModel):
-    heartbeats: list[MediaHeartbeat]
+    heartbeats: list[MediaHeartbeat] = Field(..., max_length=MAX_HEARTBEAT_BATCH)
 
 
 class ChannelLink(BaseModel):
@@ -701,7 +881,7 @@ class HomeAssistantEntityUser(BaseModel):
 
 class CreatorAlias(BaseModel):
     label: str = Field(..., min_length=1, max_length=128)
-    platform: str = Field(..., pattern="^(twitch|youtube|x|facebook|instagram|plex|tiktok|mobile-android)$")
+    platform: str = Field(..., pattern=_CREATOR_PLATFORM_PATTERN)
     channel: str = Field(..., min_length=1, max_length=128)
 
 
@@ -798,7 +978,9 @@ async def set_custom_avatar(platform: str, channel: str, file: UploadFile = File
         raise HTTPException(status_code=400, detail="File must be an image")
     _AVATAR_DIR.mkdir(exist_ok=True)
     safe = _avatar_safe(channel)
-    data = await file.read()
+    data = await file.read(MAX_AVATAR_BYTES + 1)
+    if len(data) > MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=413, detail="avatar too large")
     custom_file = _AVATAR_DIR / f"custom_{platform}_{safe}"
     custom_file.write_bytes(data)
     index = _load_custom_index()
@@ -970,16 +1152,19 @@ def media_heartbeats_batch(batch: MediaHeartbeatBatch):
 def all_channels():
     with db() as conn:
         tw = [r["channel"] for r in conn.execute(
-            "SELECT DISTINCT channel FROM heartbeats ORDER BY channel"
+            "SELECT channel FROM heartbeats UNION SELECT channel FROM heartbeat_daily ORDER BY channel"
         ).fetchall()]
         yt = [r["channel"] for r in conn.execute(
-            "SELECT DISTINCT channel FROM youtube_heartbeats ORDER BY channel"
+            "SELECT channel FROM youtube_heartbeats UNION "
+            "SELECT channel FROM youtube_heartbeat_daily ORDER BY channel"
         ).fetchall()]
         media = {}
         for p in sorted(MEDIA_PLATFORMS):
             media[p] = [r["channel"] for r in conn.execute(
-                "SELECT DISTINCT channel FROM media_heartbeats WHERE platform = ? ORDER BY channel",
-                (p,),
+                "SELECT channel FROM media_heartbeats WHERE platform = ? "
+                "UNION SELECT channel FROM media_heartbeat_daily WHERE platform = ? "
+                "ORDER BY channel",
+                (p, p),
             ).fetchall()]
     return {"twitch": tw, "youtube": yt, **media}
 
@@ -1079,9 +1264,17 @@ def yt_stats_daily(days: int = 30, user: Optional[str] = None):
             WHERE ts >= ? {user_sql}
             GROUP BY day ORDER BY day ASC
         """, (since, *user_params)).fetchall()
+        day_map = {r["day"]: r["n"] for r in rows}
+        for day, n in _rollup_days(
+            conn, "youtube_heartbeat_daily", since, True, user,
+        ).items():
+            day_map[day] = day_map.get(day, 0) + n
     return {
         "interval_seconds": HEARTBEAT_INTERVAL,
-        "days": [{"day": r["day"], "seconds": _seconds_from_count(r["n"])} for r in rows],
+        "days": [
+            {"day": day, "seconds": _seconds_from_count(day_map[day])}
+            for day in sorted(day_map)
+        ],
     }
 
 
@@ -1162,9 +1355,18 @@ def media_stats_daily(platform: str, days: int = 30, user: Optional[str] = None)
             WHERE platform = ? AND ts >= ? {user_sql}
             GROUP BY day ORDER BY day ASC
         """, (platform, since, *user_params)).fetchall()
+        day_map = {r["day"]: r["n"] for r in rows}
+        for day, n in _rollup_days(
+            conn, "media_heartbeat_daily", since, True, user,
+            "AND platform = ?", (platform,),
+        ).items():
+            day_map[day] = day_map.get(day, 0) + n
     return {
         "interval_seconds": HEARTBEAT_INTERVAL,
-        "days": [{"day": r["day"], "seconds": _seconds_from_count(r["n"])} for r in rows],
+        "days": [
+            {"day": day, "seconds": _seconds_from_count(day_map[day])}
+            for day in sorted(day_map)
+        ],
     }
 
 
@@ -1529,7 +1731,7 @@ def delete_creator_group(group_id: int):
 
 
 class BulkCreatorAlias(BaseModel):
-    platform: str = Field(..., pattern="^(twitch|youtube|x|facebook|instagram|plex|tiktok|mobile-android)$")
+    platform: str = Field(..., pattern=_CREATOR_PLATFORM_PATTERN)
     channel: str = Field(..., min_length=1, max_length=128)
 
 
@@ -1812,11 +2014,14 @@ def stats_daily(days: int = 30, include_passive: bool = True, user: Optional[str
             GROUP BY day
             ORDER BY day ASC
         """, (since, *user_params)).fetchall()
+        day_map = {r["day"]: r["n"] for r in rows}
+        for day, n in _rollup_days(conn, "heartbeat_daily", since, include_passive, user).items():
+            day_map[day] = day_map.get(day, 0) + n
     return {
         "interval_seconds": HEARTBEAT_INTERVAL,
         "days": [
-            {"day": r["day"], "seconds": _seconds_from_count(r["n"])}
-            for r in rows
+            {"day": day, "seconds": _seconds_from_count(day_map[day])}
+            for day in sorted(day_map)
         ],
     }
 
@@ -1828,52 +2033,53 @@ def stats_top_channel(window: str = "today", user: Optional[str] = None, platfor
     with db() as conn:
         if platform == "youtube":
             yt_sql, yt_params = _yt_user_clause(user)
-            row = conn.execute(f"""
+            rows = conn.execute(f"""
                 SELECT channel, COUNT(*) AS n
                 FROM youtube_heartbeats
                 WHERE ts >= ? {yt_sql}
                 GROUP BY channel
-                ORDER BY n DESC
-                LIMIT 1
-            """, (since, *yt_params)).fetchone()
-            if not row:
-                return {"channel": None, "seconds": 0}
-            return {"channel": row["channel"], "seconds": _seconds_from_count(row["n"])}
+            """, (since, *yt_params)).fetchall()
+            counts = _merge_counts(rows, _rollup_channels(
+                conn, "youtube_heartbeat_daily", since, True, user,
+            ))
+            return _top_from_counts(counts)
         if platform == "merged":
             tw_user, yt_user = _resolve_merged_user(conn, user)
             tw_sql, tw_params = _user_clause(tw_user)
             yt_sql, yt_params = _yt_user_clause(yt_user)
-            # Get top from both tables, pick overall winner
-            tw_row = conn.execute(f"""
+            # Top channel on either Twitch or YouTube (not the sum, and not
+            # the other platforms) — same comparison as before, plus rollups.
+            tw_rows = conn.execute(f"""
                 SELECT channel, COUNT(*) AS n FROM heartbeats
                 WHERE ts >= ? {tw_sql}
-                GROUP BY channel ORDER BY n DESC LIMIT 1
-            """, (since, *tw_params)).fetchone()
-            yt_row = conn.execute(f"""
+                GROUP BY channel
+            """, (since, *tw_params)).fetchall()
+            yt_rows = conn.execute(f"""
                 SELECT channel, COUNT(*) AS n FROM youtube_heartbeats
                 WHERE ts >= ? {yt_sql}
-                GROUP BY channel ORDER BY n DESC LIMIT 1
-            """, (since, *yt_params)).fetchone()
-            tw_sec = _seconds_from_count(tw_row["n"]) if tw_row else 0
-            yt_sec = _seconds_from_count(yt_row["n"]) if yt_row else 0
-            if tw_sec == 0 and yt_sec == 0:
+                GROUP BY channel
+            """, (since, *yt_params)).fetchall()
+            tw_top = _top_from_counts(_merge_counts(tw_rows, _rollup_channels(
+                conn, "heartbeat_daily", since, True, tw_user,
+            )))
+            yt_top = _top_from_counts(_merge_counts(yt_rows, _rollup_channels(
+                conn, "youtube_heartbeat_daily", since, True, yt_user,
+            )))
+            if tw_top["seconds"] == 0 and yt_top["seconds"] == 0:
                 return {"channel": None, "seconds": 0}
-            if tw_sec >= yt_sec:
-                return {"channel": tw_row["channel"], "seconds": tw_sec}
-            return {"channel": yt_row["channel"], "seconds": yt_sec}
+            return tw_top if tw_top["seconds"] >= yt_top["seconds"] else yt_top
         # Default: twitch
         user_sql, user_params = _user_clause(user)
-        row = conn.execute(f"""
+        rows = conn.execute(f"""
             SELECT channel, COUNT(*) AS n
             FROM heartbeats
             WHERE ts >= ? {user_sql}
             GROUP BY channel
-            ORDER BY n DESC
-            LIMIT 1
-        """, (since, *user_params)).fetchone()
-        if not row:
-            return {"channel": None, "seconds": 0}
-        return {"channel": row["channel"], "seconds": _seconds_from_count(row["n"])}
+        """, (since, *user_params)).fetchall()
+        counts = _merge_counts(rows, _rollup_channels(
+            conn, "heartbeat_daily", since, True, user,
+        ))
+        return _top_from_counts(counts)
 
 
 @app.get("/stats/total", dependencies=[Depends(require_api_key)])
@@ -1887,7 +2093,8 @@ def stats_total(window: str = "today", user: Optional[str] = None, platform: str
                 SELECT COUNT(*) AS n FROM youtube_heartbeats
                 WHERE ts >= ? {yt_sql}
             """, (since, *yt_params)).fetchone()
-            return {"window": window, "seconds": _seconds_from_count(row["n"])}
+            n = row["n"] + _rollup_total(conn, "youtube_heartbeat_daily", since, True, user)
+            return {"window": window, "seconds": _seconds_from_count(n)}
         if platform == "merged":
             tw_user, yt_user = _resolve_merged_user(conn, user)
             tw_sql, tw_params = _user_clause(tw_user)
@@ -1900,7 +2107,9 @@ def stats_total(window: str = "today", user: Optional[str] = None, platform: str
                 SELECT COUNT(*) AS n FROM youtube_heartbeats
                 WHERE ts >= ? {yt_sql}
             """, (since, *yt_params)).fetchone()
-            total = _seconds_from_count(tw_row["n"]) + _seconds_from_count(yt_row["n"])
+            tw_n = tw_row["n"] + _rollup_total(conn, "heartbeat_daily", since, True, tw_user)
+            yt_n = yt_row["n"] + _rollup_total(conn, "youtube_heartbeat_daily", since, True, yt_user)
+            total = _seconds_from_count(tw_n) + _seconds_from_count(yt_n)
             return {"window": window, "seconds": total}
         # Default: twitch
         user_sql, user_params = _user_clause(user)
@@ -1908,7 +2117,8 @@ def stats_total(window: str = "today", user: Optional[str] = None, platform: str
             SELECT COUNT(*) AS n FROM heartbeats
             WHERE ts >= ? {user_sql}
         """, (since, *user_params)).fetchone()
-        return {"window": window, "seconds": _seconds_from_count(row["n"])}
+        n = row["n"] + _rollup_total(conn, "heartbeat_daily", since, True, user)
+        return {"window": window, "seconds": _seconds_from_count(n)}
 
 
 @app.get("/stats/now", dependencies=[Depends(require_api_key)])
@@ -2020,7 +2230,10 @@ def stats_channel(channel: str, window: str = "today", user: Optional[str] = Non
                 SELECT COUNT(*) AS n FROM youtube_heartbeats
                 WHERE ts >= ? AND channel = ? {yt_sql}
             """, (since, channel, *yt_params)).fetchone()
-            return {"channel": channel, "window": window, "seconds": _seconds_from_count(row["n"])}
+            n = row["n"] + _rollup_channels(
+                conn, "youtube_heartbeat_daily", since, True, user,
+            ).get(channel, 0)
+            return {"channel": channel, "window": window, "seconds": _seconds_from_count(n)}
         if platform == "merged":
             tw_user, yt_user = _resolve_merged_user(conn, user)
             tw_sql, tw_params = _user_clause(tw_user)
@@ -2033,7 +2246,13 @@ def stats_channel(channel: str, window: str = "today", user: Optional[str] = Non
                 SELECT COUNT(*) AS n FROM youtube_heartbeats
                 WHERE ts >= ? AND channel = ? {yt_sql}
             """, (since, channel, *yt_params)).fetchone()
-            total = _seconds_from_count(tw_row["n"]) + _seconds_from_count(yt_row["n"])
+            tw_n = tw_row["n"] + _rollup_channels(
+                conn, "heartbeat_daily", since, True, tw_user,
+            ).get(channel, 0)
+            yt_n = yt_row["n"] + _rollup_channels(
+                conn, "youtube_heartbeat_daily", since, True, yt_user,
+            ).get(channel, 0)
+            total = _seconds_from_count(tw_n) + _seconds_from_count(yt_n)
             return {"channel": channel, "window": window, "seconds": total}
         # Default: twitch
         user_sql, user_params = _user_clause(user)
@@ -2041,7 +2260,10 @@ def stats_channel(channel: str, window: str = "today", user: Optional[str] = Non
             SELECT COUNT(*) AS n FROM heartbeats
             WHERE ts >= ? AND channel = ? {user_sql}
         """, (since, channel, *user_params)).fetchone()
-        return {"channel": channel, "window": window, "seconds": _seconds_from_count(row["n"])}
+        n = row["n"] + _rollup_channels(
+            conn, "heartbeat_daily", since, True, user,
+        ).get(channel, 0)
+        return {"channel": channel, "window": window, "seconds": _seconds_from_count(n)}
 
 
 @app.get("/stats/merged/channels", dependencies=[Depends(require_api_key)])
@@ -2119,12 +2341,20 @@ def merged_daily(days: int = 30, include_passive: bool = True, user: Optional[st
             FROM heartbeats WHERE ts >= ? {state_filter} {tw_sql} GROUP BY day
         """, (since, *tw_params)):
             day_map[r["day"]] = day_map.get(r["day"], 0) + r["n"]
+        for day, n in _rollup_days(
+            conn, "heartbeat_daily", since, include_passive, users["twitch"],
+        ).items():
+            day_map[day] = day_map.get(day, 0) + n
         yt_sql, yt_params = _yt_user_clause(users["youtube"])
         for r in conn.execute(f"""
             SELECT date(ts, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
             FROM youtube_heartbeats WHERE ts >= ? {state_filter} {yt_sql} GROUP BY day
         """, (since, *yt_params)):
             day_map[r["day"]] = day_map.get(r["day"], 0) + r["n"]
+        for day, n in _rollup_days(
+            conn, "youtube_heartbeat_daily", since, include_passive, users["youtube"],
+        ).items():
+            day_map[day] = day_map.get(day, 0) + n
         for p in sorted(MEDIA_PLATFORMS):
             m_sql, m_params = _media_user_clause(users.get(p))
             for r in conn.execute(f"""
@@ -2133,6 +2363,11 @@ def merged_daily(days: int = 30, include_passive: bool = True, user: Optional[st
                 {state_filter} {m_sql} GROUP BY day
             """, (p, since, *m_params)):
                 day_map[r["day"]] = day_map.get(r["day"], 0) + r["n"]
+            for day, n in _rollup_days(
+                conn, "media_heartbeat_daily", since, include_passive, users.get(p),
+                "AND platform = ?", (p,),
+            ).items():
+                day_map[day] = day_map.get(day, 0) + n
     return {
         "interval_seconds": HEARTBEAT_INTERVAL,
         "days": [
@@ -2149,20 +2384,31 @@ def stats_users():
     with db() as conn:
         rows = conn.execute("""
             SELECT
-                twitch_user AS user,
+                COALESCE(twitch_user, 'anonymous') AS user,
                 MAX(ts) AS last_ts,
                 COUNT(*) AS count
             FROM heartbeats
-            WHERE twitch_user IS NOT NULL
-            GROUP BY twitch_user
-            ORDER BY last_ts DESC
+            GROUP BY COALESCE(twitch_user, 'anonymous')
         """).fetchall()
-    return {
-        "users": [
-            {"user": r["user"], "last_ts": r["last_ts"], "count": r["count"]}
-            for r in rows
-        ]
-    }
+        extra = conn.execute("""
+            SELECT
+                CASE WHEN user_key = '' THEN 'anonymous' ELSE user_key END AS user,
+                MAX(day_start) AS last_ts,
+                SUM(n) AS count
+            FROM heartbeat_daily
+            GROUP BY user_key
+        """).fetchall()
+    merged = {}
+    for row in list(rows) + list(extra):
+        cur = merged.get(row["user"])
+        if cur is None:
+            merged[row["user"]] = {
+                "user": row["user"], "last_ts": row["last_ts"], "count": row["count"],
+            }
+        else:
+            cur["count"] += row["count"]
+            cur["last_ts"] = max(cur["last_ts"], row["last_ts"])
+    return {"users": sorted(merged.values(), key=lambda u: u["last_ts"], reverse=True)}
 
 
 @app.get("/stats/categories", dependencies=[Depends(require_api_key)])
@@ -2186,13 +2432,16 @@ def stats_categories(window: str = "today", user: Optional[str] = None, platform
             FROM heartbeats
             WHERE ts >= ? AND category IS NOT NULL {user_sql}
             GROUP BY category
-            ORDER BY n DESC
-            LIMIT 10
         """, (since, *user_params)).fetchall()
+        counts = {r["category"]: r["n"] for r in rows}
+        who = tw_user if platform == "merged" else user
+        for cat, n in _rollup_categories(conn, since, who).items():
+            counts[cat] = counts.get(cat, 0) + n
+        ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
     return {
         "categories": [
-            {"category": r["category"], "seconds": _seconds_from_count(r["n"])}
-            for r in rows
+            {"category": cat, "seconds": _seconds_from_count(n)}
+            for cat, n in ranked
         ]
     }
 
@@ -2244,6 +2493,99 @@ def _user_clause(user):
     return _build_user_clause("twitch_user", user)
 
 
+def _user_key_clause(user):
+    """Same filters as `_build_user_clause`, for daily summaries where a
+    missing account is stored as '' rather than NULL."""
+    if user is None:
+        return "", ()
+    if isinstance(user, (list, tuple)):
+        vals = [v for v in user if v]
+        if not vals:
+            return "", ()
+        placeholders = ",".join("?" for _ in vals)
+        return f"AND user_key IN ({placeholders})", tuple(vals)
+    if user == "anonymous":
+        return "AND user_key = ''", ()
+    return "AND user_key = ?", (user,)
+
+
+def _rollup_filter(include_passive, user):
+    state_sql = "" if include_passive else "AND state = 'active'"
+    user_sql, user_params = _user_key_clause(user)
+    return state_sql, user_sql, user_params
+
+
+def _rollup_channels(conn, table, since, include_passive, user, extra_sql="", extra_params=()):
+    state_sql, user_sql, user_params = _rollup_filter(include_passive, user)
+    rows = conn.execute(
+        f"""
+        SELECT channel, SUM(n) AS n
+        FROM {table}
+        WHERE day_start >= ? {state_sql} {user_sql} {extra_sql}
+        GROUP BY channel
+        """,
+        (since, *user_params, *extra_params),
+    ).fetchall()
+    return {r["channel"]: r["n"] for r in rows}
+
+
+def _rollup_days(conn, table, since, include_passive, user, extra_sql="", extra_params=()):
+    state_sql, user_sql, user_params = _rollup_filter(include_passive, user)
+    rows = conn.execute(
+        f"""
+        SELECT day, SUM(n) AS n
+        FROM {table}
+        WHERE day_start >= ? {state_sql} {user_sql} {extra_sql}
+        GROUP BY day
+        """,
+        (since, *user_params, *extra_params),
+    ).fetchall()
+    return {r["day"]: r["n"] for r in rows}
+
+
+def _rollup_total(conn, table, since, include_passive, user, extra_sql="", extra_params=()):
+    state_sql, user_sql, user_params = _rollup_filter(include_passive, user)
+    row = conn.execute(
+        f"""
+        SELECT COALESCE(SUM(n), 0) AS n
+        FROM {table}
+        WHERE day_start >= ? {state_sql} {user_sql} {extra_sql}
+        """,
+        (since, *user_params, *extra_params),
+    ).fetchone()
+    return row["n"]
+
+
+def _rollup_categories(conn, since, user):
+    user_sql, user_params = _user_key_clause(user)
+    rows = conn.execute(
+        f"""
+        SELECT category, SUM(n) AS n
+        FROM heartbeat_daily
+        WHERE day_start >= ? AND category != '' {user_sql}
+        GROUP BY category
+        """,
+        (since, *user_params),
+    ).fetchall()
+    return {r["category"]: r["n"] for r in rows}
+
+
+def _merge_counts(rows, extra):
+    counts = {r["channel"]: r["n"] for r in rows}
+    for channel, n in extra.items():
+        counts[channel] = counts.get(channel, 0) + n
+    return counts
+
+
+def _top_from_counts(counts):
+    if not counts:
+        return {"channel": None, "seconds": 0}
+    channel, n = max(counts.items(), key=lambda kv: kv[1])
+    if n <= 0:
+        return {"channel": None, "seconds": 0}
+    return {"channel": channel, "seconds": _seconds_from_count(n)}
+
+
 def _stats_since(since: int, include_passive: bool, user: Optional[str] = None):
     state_filter = "" if include_passive else "AND state = 'active'"
     user_sql, user_params = _user_clause(user)
@@ -2253,13 +2595,16 @@ def _stats_since(since: int, include_passive: bool, user: Optional[str] = None):
             FROM heartbeats
             WHERE ts >= ? {state_filter} {user_sql}
             GROUP BY channel
-            ORDER BY n DESC
         """, (since, *user_params)).fetchall()
+        counts = _merge_counts(rows, _rollup_channels(
+            conn, "heartbeat_daily", since, include_passive, user,
+        ))
+    ordered = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
     return {
         "interval_seconds": HEARTBEAT_INTERVAL,
         "channels": [
-            {"channel": r["channel"], "seconds": _seconds_from_count(r["n"])}
-            for r in rows
+            {"channel": channel, "seconds": _seconds_from_count(n)}
+            for channel, n in ordered
         ],
     }
 
@@ -2284,6 +2629,114 @@ def _local_midnight() -> int:
     return int(time.mktime(midnight_struct))
 
 
+def _day_start_local(day: str) -> int:
+    year, month, day_n = (int(part) for part in day.split("-"))
+    return int(time.mktime((year, month, day_n, 0, 0, 0, 0, 0, -1)))
+
+
+def _retention_cutoff():
+    days = HEARTBEAT_RAW_RETENTION_DAYS
+    if days <= 0:
+        return None
+    return _local_midnight() - days * 86400
+
+
+def prune_old_heartbeats():
+    """Roll raw heartbeats older than the retention window into daily
+    summaries, then delete them.
+
+    No-op when HEARTBEAT_RAW_RETENTION_DAYS is 0 (the default), so an upgrade
+    does not delete anything. The cutoff is a local midnight, so a pruned day
+    is removed in full. Stats queries add the summary rows back, which keeps
+    channel, daily, and all-time totals the same. Video and playlist rankings
+    only cover the raw rows that are still kept.
+    """
+    cutoff = _retention_cutoff()
+    if cutoff is None:
+        return {"enabled": False, "cutoff": None, "deleted": {}}
+    deleted = {}
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT date(ts, 'unixepoch', 'localtime') AS day,
+                   channel, state,
+                   COALESCE(twitch_user, '') AS user_key,
+                   COALESCE(category, '') AS category,
+                   COUNT(*) AS n
+            FROM heartbeats
+            WHERE ts < ?
+            GROUP BY day, channel, state, user_key, category
+        """, (cutoff,)).fetchall()
+        for row in rows:
+            if not row["day"]:
+                continue
+            conn.execute("""
+                INSERT INTO heartbeat_daily
+                    (day, day_start, channel, state, user_key, category, n)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day, channel, state, user_key, category)
+                DO UPDATE SET n = heartbeat_daily.n + excluded.n
+            """, (
+                row["day"], _day_start_local(row["day"]), row["channel"],
+                row["state"], row["user_key"], row["category"], row["n"],
+            ))
+        deleted["heartbeats"] = conn.execute(
+            "DELETE FROM heartbeats WHERE ts < ?", (cutoff,)
+        ).rowcount
+
+        rows = conn.execute("""
+            SELECT date(ts, 'unixepoch', 'localtime') AS day,
+                   channel, state,
+                   COALESCE(youtube_user, '') AS user_key,
+                   COUNT(*) AS n
+            FROM youtube_heartbeats
+            WHERE ts < ?
+            GROUP BY day, channel, state, user_key
+        """, (cutoff,)).fetchall()
+        for row in rows:
+            if not row["day"]:
+                continue
+            conn.execute("""
+                INSERT INTO youtube_heartbeat_daily
+                    (day, day_start, channel, state, user_key, n)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day, channel, state, user_key)
+                DO UPDATE SET n = youtube_heartbeat_daily.n + excluded.n
+            """, (
+                row["day"], _day_start_local(row["day"]), row["channel"],
+                row["state"], row["user_key"], row["n"],
+            ))
+        deleted["youtube_heartbeats"] = conn.execute(
+            "DELETE FROM youtube_heartbeats WHERE ts < ?", (cutoff,)
+        ).rowcount
+
+        rows = conn.execute("""
+            SELECT date(ts, 'unixepoch', 'localtime') AS day,
+                   platform, channel, state,
+                   COALESCE(media_user, '') AS user_key,
+                   COUNT(*) AS n
+            FROM media_heartbeats
+            WHERE ts < ?
+            GROUP BY day, platform, channel, state, user_key
+        """, (cutoff,)).fetchall()
+        for row in rows:
+            if not row["day"]:
+                continue
+            conn.execute("""
+                INSERT INTO media_heartbeat_daily
+                    (day, day_start, platform, channel, state, user_key, n)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day, platform, channel, state, user_key)
+                DO UPDATE SET n = media_heartbeat_daily.n + excluded.n
+            """, (
+                row["day"], _day_start_local(row["day"]), row["platform"],
+                row["channel"], row["state"], row["user_key"], row["n"],
+            ))
+        deleted["media_heartbeats"] = conn.execute(
+            "DELETE FROM media_heartbeats WHERE ts < ?", (cutoff,)
+        ).rowcount
+    return {"enabled": True, "cutoff": cutoff, "deleted": deleted}
+
+
 def _yt_user_clause(user):
     return _build_user_clause("youtube_user", user)
 
@@ -2300,12 +2753,20 @@ def _platform_channel_seconds(conn, since, users, include_passive=True):
         WHERE ts >= ? {state_filter} {tw_sql} GROUP BY channel
     """, (since, *tw_params)):
         counts[("twitch", r["channel"])] = r["n"]
+    for channel, n in _rollup_channels(
+        conn, "heartbeat_daily", since, include_passive, users.get("twitch"),
+    ).items():
+        counts[("twitch", channel)] = counts.get(("twitch", channel), 0) + n
     yt_sql, yt_params = _yt_user_clause(users.get("youtube"))
     for r in conn.execute(f"""
         SELECT channel, COUNT(*) AS n FROM youtube_heartbeats
         WHERE ts >= ? {state_filter} {yt_sql} GROUP BY channel
     """, (since, *yt_params)):
         counts[("youtube", r["channel"])] = r["n"]
+    for channel, n in _rollup_channels(
+        conn, "youtube_heartbeat_daily", since, include_passive, users.get("youtube"),
+    ).items():
+        counts[("youtube", channel)] = counts.get(("youtube", channel), 0) + n
     for p in sorted(MEDIA_PLATFORMS):
         m_sql, m_params = _media_user_clause(users.get(p))
         for r in conn.execute(f"""
@@ -2313,6 +2774,11 @@ def _platform_channel_seconds(conn, since, users, include_passive=True):
             WHERE platform = ? AND ts >= ? {state_filter} {m_sql} GROUP BY channel
         """, (p, since, *m_params)):
             counts[(p, r["channel"])] = r["n"]
+        for channel, n in _rollup_channels(
+            conn, "media_heartbeat_daily", since, include_passive, users.get(p),
+            "AND platform = ?", (p,),
+        ).items():
+            counts[(p, channel)] = counts.get((p, channel), 0) + n
     return counts
 
 
@@ -2353,18 +2819,22 @@ def _media_stats_since(platform: str, since: int, include_passive: bool, user: O
             FROM media_heartbeats
             WHERE platform = ? AND ts >= ? {state_filter} {user_sql}
             GROUP BY channel
-            ORDER BY n DESC
         """, (platform, since, *user_params)).fetchall()
+        counts = _merge_counts(rows, _rollup_channels(
+            conn, "media_heartbeat_daily", since, include_passive, user,
+            "AND platform = ?", (platform,),
+        ))
         names = _media_display_names(conn, platform)
+    ordered = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
     return {
         "interval_seconds": HEARTBEAT_INTERVAL,
         "channels": [
             {
-                "channel": r["channel"],
-                "display_name": names.get(r["channel"]),
-                "seconds": _seconds_from_count(r["n"]),
+                "channel": channel,
+                "display_name": names.get(channel),
+                "seconds": _seconds_from_count(n),
             }
-            for r in rows
+            for channel, n in ordered
         ],
     }
 
@@ -2412,13 +2882,16 @@ def _yt_stats_since(since: int, include_passive: bool, user: Optional[str] = Non
             FROM youtube_heartbeats
             WHERE ts >= ? {state_filter} {user_sql}
             GROUP BY channel
-            ORDER BY n DESC
         """, (since, *user_params)).fetchall()
+        counts = _merge_counts(rows, _rollup_channels(
+            conn, "youtube_heartbeat_daily", since, include_passive, user,
+        ))
+    ordered = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
     return {
         "interval_seconds": HEARTBEAT_INTERVAL,
         "channels": [
-            {"channel": r["channel"], "seconds": _seconds_from_count(r["n"])}
-            for r in rows
+            {"channel": channel, "seconds": _seconds_from_count(n)}
+            for channel, n in ordered
         ],
     }
 
@@ -2443,6 +2916,15 @@ EXPORT_TABLES = {
     "creator_aliases": ["id", "group_id", "platform", "channel"],
     "user_accounts": ["id", "label"],
     "user_account_handles": ["id", "account_id", "platform", "handle"],
+    "heartbeat_daily": [
+        "day", "day_start", "channel", "state", "user_key", "category", "n",
+    ],
+    "youtube_heartbeat_daily": [
+        "day", "day_start", "channel", "state", "user_key", "n",
+    ],
+    "media_heartbeat_daily": [
+        "day", "day_start", "platform", "channel", "state", "user_key", "n",
+    ],
 }
 
 
@@ -2463,7 +2945,8 @@ def backup_database():
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
     tmp.close()
     try:
-        with sqlite3.connect(DB_PATH) as src:
+        with sqlite3.connect(DB_PATH, timeout=SQLITE_TIMEOUT_S) as src:
+            src.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_MS}")
             with sqlite3.connect(tmp.name) as dst:
                 src.backup(dst)
         data = pathlib.Path(tmp.name).read_bytes()
@@ -2482,7 +2965,9 @@ async def import_data(file: UploadFile = File(...), mode: str = "merge"):
     if mode not in ("merge", "replace"):
         raise HTTPException(400, "mode must be 'merge' or 'replace'")
 
-    raw = await file.read()
+    raw = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(raw) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, "import too large")
     try:
         payload = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -2495,7 +2980,10 @@ async def import_data(file: UploadFile = File(...), mode: str = "merge"):
     counts = {}
     with db() as conn:
         if mode == "replace":
-            for table in EXPORT_TABLES:
+            # Handles reference accounts and aliases reference groups. Delete
+            # children first so foreign keys don't drop rows we are about to
+            # restore with their original ids.
+            for table in reversed(list(EXPORT_TABLES)):
                 if table in tables:
                     conn.execute(f"DELETE FROM {table}")
 
@@ -2504,13 +2992,19 @@ async def import_data(file: UploadFile = File(...), mode: str = "merge"):
             if not rows:
                 counts[table] = 0
                 continue
-            non_id_cols = [c for c in cols if c != "id"]
-            placeholders = ", ".join("?" for _ in non_id_cols)
-            col_names = ", ".join(non_id_cols)
             verb = "INSERT OR IGNORE" if mode == "merge" else "INSERT"
             inserted = 0
             for row in rows:
-                vals = [row.get(c) for c in non_id_cols]
+                # Replace mode keeps primary keys so creator_aliases.group_id
+                # and user_account_handles.account_id still point at the right
+                # parent. Merge keeps the old behaviour of assigning new ids.
+                if mode == "replace":
+                    insert_cols = [c for c in cols if c != "id" or row.get("id") is not None]
+                else:
+                    insert_cols = [c for c in cols if c != "id"]
+                placeholders = ", ".join("?" for _ in insert_cols)
+                col_names = ", ".join(insert_cols)
+                vals = [row.get(c) for c in insert_cols]
                 try:
                     conn.execute(
                         f"{verb} INTO {table} ({col_names}) VALUES ({placeholders})",
@@ -2522,24 +3016,6 @@ async def import_data(file: UploadFile = File(...), mode: str = "merge"):
             counts[table] = inserted
 
     return {"status": "ok", "mode": mode, "imported": counts}
-
-
-# ---------- Plex poller ----------
-
-import plex_poller
-import home_assistant_poller
-
-
-@app.on_event("startup")
-def _start_plex_poller():
-    plex_poller.start(DB_PATH, HEARTBEAT_INTERVAL)
-    print("[watchtime] Plex poller thread running (idle until configured)")
-
-
-@app.on_event("startup")
-def _start_home_assistant_poller():
-    home_assistant_poller.start(DB_PATH, HEARTBEAT_INTERVAL)
-    print("[watchtime] Home Assistant poller thread running (idle until configured)")
 
 
 # ---------- Google Drive backup ----------
@@ -2585,7 +3061,8 @@ def gdrive_backup_now():
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
     tmp.close()
     try:
-        with sqlite3.connect(DB_PATH) as src:
+        with sqlite3.connect(DB_PATH, timeout=SQLITE_TIMEOUT_S) as src:
+            src.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_MS}")
             with sqlite3.connect(tmp.name) as dst:
                 src.backup(dst)
         ts = time.strftime("%Y-%m-%d_%H%M%S")

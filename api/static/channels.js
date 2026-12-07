@@ -1,3 +1,13 @@
+function escapeHtml(str) {
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+function stripBrokenImages(root) {
+  root.querySelectorAll("img").forEach((img) => {
+    img.addEventListener("error", () => img.remove(), { once: true });
+  });
+}
+
 // ---------- Constants ----------
 const STORAGE_KEY = "watchtime_api_key";
 const ACCOUNT_KEY = "watchtime_account";
@@ -206,27 +216,29 @@ async function refresh() {
       const row = document.createElement("div");
       row.className = "ranked-row";
       let avatarImg = "";
-      let name = c.channel;
+      let name = escapeHtml(c.channel);
+      const label = c.channel || c.label;
       if (state.platform === "merged") {
         const primary = c.primary;
-        avatarImg = `<img src="/avatars/${primary.platform}/${encodeURIComponent(primary.channel)}" alt="" onerror="this.remove()">`;
+        avatarImg = `<img src="/avatars/${encodeURIComponent(primary.platform)}/${encodeURIComponent(primary.channel)}" alt="">`;
         const badges = c.platforms.map(p =>
-          `<span class="platform-badge ${p}">${(PLATFORM_BADGES[p] || p.toUpperCase())}</span>`
+          `<span class="platform-badge ${escapeHtml(p)}">${escapeHtml(PLATFORM_BADGES[p] || p)}</span>`
         ).join(" ");
-        name = `${c.label} ${badges}`;
+        name = `${escapeHtml(c.label)} ${badges}`;
       } else {
         const host = state.platform === "youtube" ? "youtube" : "twitch";
-        avatarImg = `<img src="/avatars/${host}/${encodeURIComponent(c.channel)}" alt="" onerror="this.remove()">`;
+        avatarImg = `<img src="/avatars/${host}/${encodeURIComponent(c.channel)}" alt="">`;
       }
       row.innerHTML = `
         <div class="rank mono">#${i + 1}</div>
-        <div class="avatar" style="background:${avatarColor(c.channel || c.label)}">${(c.channel || c.label)[0].toUpperCase()}${avatarImg}</div>
+        <div class="avatar" style="background:${avatarColor(label)}">${escapeHtml(label[0].toUpperCase())}${avatarImg}</div>
         <div class="name">${name}</div>
         <div class="value mono">${fmtDuration(c.seconds)}</div>
         <div class="bar"><span style="width:${(c.seconds / max * 100).toFixed(1)}%"></span></div>
       `;
       root.appendChild(row);
     });
+    stripBrokenImages(root);
   } catch (e) {
     console.warn("refresh failed", e);
     $("channels").innerHTML =
