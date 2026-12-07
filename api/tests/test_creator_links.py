@@ -89,9 +89,38 @@ def test_merged_channels_rolls_up_linked_creator(client, auth_headers, db):
     assert len(data["rows"]) == 1
     row = data["rows"][0]
     assert row["label"] == "MrBeast"
-    assert row["seconds"] == 180   # 2 YT + 1 Plex heartbeats * 60? -> uses interval
+    assert row["seconds"] == 30   # 2 YT + 1 Plex heartbeats * 10s interval
     assert set(row["platforms"]) == {"youtube", "plex"}
-    assert data["total_seconds"] == 180
+    assert data["total_seconds"] == 30
+
+
+def test_merged_channels_rolls_up_android(client, auth_headers, db):
+    """Android usage (app name) and media-notification creators both link."""
+    now = int(time.time())
+    insert_youtube_heartbeat(db, ts=now - 10, channel="mrbeast")
+    insert_media_heartbeat(db, ts=now - 20, platform="mobile-android", channel="mrbeast")
+    insert_media_heartbeat(db, ts=now - 30, platform="mobile-android", channel="youtube")
+    db.commit()
+
+    for platform, channel in (
+        ("youtube", "mrbeast"),
+        ("mobile-android", "mrbeast"),
+        ("mobile-android", "youtube"),
+    ):
+        res = client.post(
+            "/settings/creator-links",
+            json={"label": "MrBeast", "platform": platform, "channel": channel},
+            headers=auth_headers,
+        )
+        assert res.status_code == 200, res.text
+
+    data = client.get("/stats/merged/channels?window=today", headers=auth_headers).json()
+    assert len(data["rows"]) == 1
+    row = data["rows"][0]
+    assert row["label"] == "MrBeast"
+    assert set(row["platforms"]) == {"youtube", "mobile-android"}
+    assert row["seconds"] == 30
+    assert data["total_seconds"] == 30
 
 
 def test_merged_channels_unlinked_are_separate(client, auth_headers, db):
@@ -135,7 +164,7 @@ def test_merged_daily_combines_platforms(client, auth_headers, db):
     db.commit()
     days = client.get("/stats/merged/daily?days=2", headers=auth_headers).json()["days"]
     total = sum(d["seconds"] for d in days)
-    assert total == 180  # 3 heartbeats across 3 platforms today
+    assert total == 30  # 3 heartbeats across 3 platforms today
 
 
 def test_merged_requires_auth(client):

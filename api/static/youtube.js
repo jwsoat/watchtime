@@ -1,3 +1,13 @@
+function escapeHtml(str) {
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+function stripBrokenImages(root) {
+  root.querySelectorAll("img").forEach((img) => {
+    img.addEventListener("error", () => img.remove(), { once: true });
+  });
+}
+
 document.body.classList.add("yt-page");
 
 const POLL_MS = 10_000;
@@ -175,13 +185,14 @@ async function updateTopChannels() {
     row.className = "ranked-row";
     row.innerHTML = `
       <div class="rank mono">#${i + 1}</div>
-      <div class="avatar" style="background:${avatarColor(c.channel)}">${c.channel[0].toUpperCase()}<img src="/avatars/youtube/${encodeURIComponent(c.channel)}" alt="" onerror="this.remove()"></div>
-      <div class="name">${c.channel}</div>
+      <div class="avatar" style="background:${avatarColor(c.channel)}">${escapeHtml(c.channel[0].toUpperCase())}<img src="/avatars/youtube/${encodeURIComponent(c.channel)}" alt=""></div>
+      <div class="name">${escapeHtml(c.channel)}</div>
       <div class="value mono">${fmtDuration(c.seconds)}</div>
       <div class="bar"><span style="width:${(c.seconds / max * 100).toFixed(1)}%"></span></div>
     `;
     root.appendChild(row);
   });
+  stripBrokenImages(root);
   if (channels.length === 0) root.innerHTML = '<div style="color:var(--muted)">No data yet.</div>';
 }
 
@@ -197,7 +208,7 @@ async function updateTopVideos() {
     row.innerHTML = `
       <div class="rank mono">#${i + 1}</div>
       <div class="avatar" style="background:${avatarColor(v.title)}">▶</div>
-      <div class="name">${v.title}</div>
+      <div class="name">${escapeHtml(v.title)}</div>
       <div class="value mono">${fmtDuration(v.seconds)}</div>
       <div class="bar"><span style="width:${(v.seconds / max * 100).toFixed(1)}%"></span></div>
     `;

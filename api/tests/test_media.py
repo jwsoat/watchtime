@@ -57,6 +57,29 @@ def test_media_ingest_requires_auth(client):
     assert client.post("/media/heartbeats", json={"heartbeats": []}).status_code == 401
 
 
+def test_heartbeat_batch_is_capped(client, auth_headers):
+    beat = {
+        "ts": 1, "channel": "a", "state": "active",
+        "tab_visible": True, "client_id": "c",
+    }
+    res = client.post(
+        "/heartbeats",
+        json={"heartbeats": [beat] * 5001},
+        headers=auth_headers,
+    )
+    assert res.status_code == 422
+
+
+def test_avatar_upload_is_capped(client, auth_headers):
+    payload = b"\xff\xd8\xff" + b"x" * (2 * 1024 * 1024)
+    res = client.post(
+        "/avatars/twitch/someone",
+        files={"file": ("a.jpg", payload, "image/jpeg")},
+        headers=auth_headers,
+    )
+    assert res.status_code == 413
+
+
 # ---------- stats ----------
 
 def test_media_today_counts_seconds_per_platform(client, auth_headers, db):
@@ -69,7 +92,7 @@ def test_media_today_counts_seconds_per_platform(client, auth_headers, db):
     res = client.get("/stats/media/x/today", headers=auth_headers)
     data = res.json()
     assert data["channels"][0]["channel"] == "nasa"
-    assert data["channels"][0]["seconds"] == 120
+    assert data["channels"][0]["seconds"] == 20
     # instagram heartbeat must not leak into x
     assert all(c["channel"] != "natgeo" for c in data["channels"])
 
@@ -101,7 +124,7 @@ def test_media_exclude_passive(client, auth_headers, db):
     insert_media_heartbeat(db, ts=now - 20, platform="x", channel="a", state="passive")
     db.commit()
     res = client.get("/stats/media/x/today?include_passive=false", headers=auth_headers)
-    assert res.json()["channels"][0]["seconds"] == 60
+    assert res.json()["channels"][0]["seconds"] == 10
 
 
 def test_media_week_excludes_old(client, auth_headers, db):
@@ -130,7 +153,7 @@ def test_media_videos_top_titles(client, auth_headers, db):
     db.commit()
     videos = client.get("/stats/media/instagram/videos?window=today", headers=auth_headers).json()["videos"]
     assert videos[0]["title"] == "Reel 1"
-    assert videos[0]["seconds"] == 120
+    assert videos[0]["seconds"] == 20
 
 
 def test_media_now_returns_recent_active(client, auth_headers, db):
@@ -174,7 +197,7 @@ def test_plex_rows_from_sessions_maps_fields():
     # (ts, platform, channel, title, video_id, state, tab_visible, media_user, client_id)
     assert ep[1] == "plex"
     assert ep[2] == "the show"
-    assert ep[3] == "Pilot"
+    assert ep[3] == "Pilot — The Show"
     assert ep[5] == "active"
     assert ep[7] == "alice"
     assert rows[1][2] == "a film"   # movie falls back to its own title
@@ -206,19 +229,11 @@ def test_plex_studio_ignored_by_default():
     assert rows[0][2] == "some upload"  # title, studio ignored
 
 
-def test_plex_channel_from_studio_env(monkeypatch):
+def test_plex_read_config_when_database_has_no_row(tmp_path):
+    """Config lives in plex_config, not process env. A database without that
+    row reports unconfigured and the poller loop no-ops until the UI saves one."""
     import plex_poller
-    monkeypatch.setenv("PLEX_CHANNEL_FROM_STUDIO", "true")
-    assert plex_poller._channel_from_studio() is True
-    monkeypatch.setenv("PLEX_CHANNEL_FROM_STUDIO", "0")
-    assert plex_poller._channel_from_studio() is False
-    monkeypatch.delenv("PLEX_CHANNEL_FROM_STUDIO", raising=False)
-    assert plex_poller._channel_from_studio() is False
-
-
-def test_plex_not_configured_by_default(monkeypatch):
-    import plex_poller
-    monkeypatch.delenv("PLEX_BASE_URL", raising=False)
-    monkeypatch.delenv("PLEX_TOKEN", raising=False)
-    assert plex_poller.is_configured() is False
-    assert plex_poller.start("/tmp/whatever.db", 10) is False
+    path = tmp_path / "empty.db"
+    import sqlite3
+    sqlite3.connect(path).close()
+    assert plex_poller._read_config(str(path)) == (None, None, False)

@@ -23,7 +23,7 @@ it records:
 - tab visibility
 - user activity state (active, passive, audio-only)
 
-Heartbeats buffer in `chrome.storage.local` and flush to the API every minute.
+Heartbeats buffer in `chrome.storage.local` and flush to the API about every 30 seconds.
 If the API is unreachable, they accumulate locally (up to 5000) and flush on
 next success.
 
@@ -90,8 +90,11 @@ curl -H "X-API-Key: $API_KEY" https://stats.jwsoat.co.nz/stats/today
 ### 3. Android (native APK — preferred)
 
 App usage is tracked as the `mobile-android` platform, where `channel` is the
-foreground **app name** (dashboards therefore rank apps, not creators). The
-native agent in [`android/`](android/README.md) runs its own foreground service,
+foreground **app name** (dashboards therefore rank apps, not creators), unless
+the phone read a media notification — then `channel` is that creator, and a
+configured YouTube API key resolves it to the channel's @handle. Link either
+value to a creator under **Settings → Creator links → Android**. The native
+agent in [`android/`](android/README.md) runs its own foreground service,
 detects the foreground app via UsageStats and POSTs the same heartbeat the
 extension sends — no Tasker needed.
 
@@ -120,7 +123,7 @@ client; no APK build needed.
 
 1. Install Tasker and grant it **Usage Stats** access (Tasker prompts for it
    when you add an Application context).
-2. Import the profiles from [`tasker/watchtime-mobile-android.xml`](tasker/watchtime-mobile-android.xml)
+2. Import the profiles from [`tasker/watchtime-mobile-android.prj.xml`](tasker/watchtime-mobile-android.prj.xml)
    (Tasker → long-press the project list → **Import**), or build them by hand
    as described in [`tasker/README.md`](tasker/README.md).
 3. In the imported `WT Setup` task, set `%WT_URL` to your API URL and `%WT_KEY`
@@ -279,7 +282,8 @@ docker exec twitch-watch-api sh -c \
 |----------|----------|---------|-------------|
 | `API_KEY` | Yes | — | Auth key for all protected endpoints |
 | `DB_PATH` | No | `/data/watchtime.db` | SQLite database path |
-| `HEARTBEAT_INTERVAL_SECONDS` | No | `10` | Heartbeat-to-seconds multiplier |
+| `HEARTBEAT_INTERVAL_SECONDS` | No | `10` | Heartbeat-to-seconds multiplier. Matches the extension and Android clients, which send a beat every 10 seconds |
+| `HEARTBEAT_RAW_RETENTION_DAYS` | No | `0` | Days of raw heartbeats to keep. `0` disables pruning. Older rows are rolled into daily summaries first, so channel, daily, and all-time totals stay accurate. Video and playlist rankings only cover the raw rows still kept |
 | `GDRIVE_CLIENT_ID` | No | — | Google OAuth client ID (for Drive backup) |
 | `GDRIVE_CLIENT_SECRET` | No | — | Google OAuth client secret |
 | `PLEX_BASE_URL` | No | — | Plex Media Server URL, e.g. `http://192.168.1.10:32400` (enables Plex poller) |

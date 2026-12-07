@@ -30,10 +30,17 @@ _YOUTUBE_APP_NAMES = {"youtube", "youtube tv", "youtube music"}
 _HANDLE_RETRY_S = 24 * 3600
 
 
+def _connect(db_path: str):
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
 def _read_api_key(db_path: str):
     """Return the YouTube Data API key from home_assistant_config, or None."""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = _connect(db_path)
         try:
             row = conn.execute(
                 "SELECT api_key FROM home_assistant_config WHERE id = 1"
@@ -50,7 +57,7 @@ def _read_api_key(db_path: str):
 def _load_handle_cache(db_path: str):
     """Return {display_name: handle_or_None} from the resolution cache."""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = _connect(db_path)
         try:
             rows = conn.execute(
                 "SELECT display_name, handle FROM youtube_channel_handles"
@@ -64,7 +71,7 @@ def _load_handle_cache(db_path: str):
 
 def _save_handle_cache(db_path: str, display_name: str, handle):
     """Upsert one resolution result (handle may be None = lookup failed)."""
-    conn = sqlite3.connect(db_path)
+    conn = _connect(db_path)
     try:
         conn.execute(
             "INSERT INTO youtube_channel_handles (display_name, handle, resolved_at) "
@@ -123,7 +130,7 @@ def _resolve_handle(api_key: str, display_name: str):
 def _read_config(db_path: str):
     """Return (base_url, token) from home_assistant_config, or (None, None)."""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = _connect(db_path)
         try:
             row = conn.execute(
                 "SELECT base_url, token FROM home_assistant_config WHERE id = 1"
@@ -140,7 +147,7 @@ def _read_config(db_path: str):
 def _read_entity_users(db_path: str):
     """Return {entity_id: youtube_user} for every configured mapping."""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = _connect(db_path)
         try:
             rows = conn.execute(
                 "SELECT entity_id, youtube_user FROM home_assistant_entity_users"
@@ -230,7 +237,7 @@ def _rows_from_states(states, now: int, entity_users=None, resolver=None):
 def _insert(db_path: str, rows):
     if not rows:
         return
-    conn = sqlite3.connect(db_path)
+    conn = _connect(db_path)
     try:
         conn.executemany(
             "INSERT INTO youtube_heartbeats "
@@ -272,7 +279,7 @@ def _make_resolver(db_path: str, api_key):
 def _retry_time(db_path: str, display_name: str):
     """resolved_at timestamp for a cache entry (0 when missing)."""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = _connect(db_path)
         try:
             row = conn.execute(
                 "SELECT resolved_at FROM youtube_channel_handles "

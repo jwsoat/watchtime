@@ -1,3 +1,13 @@
+function escapeHtml(str) {
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+function stripBrokenImages(root) {
+  root.querySelectorAll("img").forEach((img) => {
+    img.addEventListener("error", () => img.remove(), { once: true });
+  });
+}
+
 // ---------- Constants ----------
 const POLL_MS = 10_000;
 const STORAGE_KEY = "watchtime_api_key";
@@ -230,13 +240,14 @@ async function updateTopChannels() {
     row.className = "ranked-row";
     row.innerHTML = `
       <div class="rank mono">#${i + 1}</div>
-      <div class="avatar" style="background:${avatarColor(c.channel)}">${c.channel[0].toUpperCase()}<img src="/avatars/twitch/${encodeURIComponent(c.channel)}" alt="" onerror="this.remove()"></div>
-      <div class="name">${c.channel}</div>
+      <div class="avatar" style="background:${avatarColor(c.channel)}">${escapeHtml(c.channel[0].toUpperCase())}<img src="/avatars/twitch/${encodeURIComponent(c.channel)}" alt=""></div>
+      <div class="name">${escapeHtml(c.channel)}</div>
       <div class="value mono">${fmtDuration(c.seconds)}</div>
       <div class="bar"><span style="width:${(c.seconds / max * 100).toFixed(1)}%"></span></div>
     `;
     root.appendChild(row);
   });
+  stripBrokenImages(root);
   if (channels.length === 0) {
     root.innerHTML = '<div style="color:var(--muted)">No data yet.</div>';
   }
@@ -254,8 +265,8 @@ async function updateTopCategories() {
     row.className = "ranked-row";
     row.innerHTML = `
       <div class="rank mono">#${i + 1}</div>
-      <div class="avatar" style="background:${avatarColor(c.category)}">${c.category[0].toUpperCase()}</div>
-      <div class="name">${c.category}</div>
+      <div class="avatar" style="background:${avatarColor(c.category)}">${escapeHtml(c.category[0].toUpperCase())}</div>
+      <div class="name">${escapeHtml(c.category)}</div>
       <div class="value mono">${fmtDuration(c.seconds)}</div>
       <div class="bar"><span style="width:${(c.seconds / max * 100).toFixed(1)}%"></span></div>
     `;
@@ -335,7 +346,7 @@ async function updateRecent() {
     const row = document.createElement("div");
     row.className = "recent-row";
     row.innerHTML = `
-      <div>${r.channel}</div>
+      <div>${escapeHtml(r.channel)}</div>
       <div class="when">${fmtRelative(r.last_ts)}</div>
     `;
     root.appendChild(row);

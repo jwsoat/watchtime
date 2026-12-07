@@ -80,7 +80,7 @@ def test_categories_returns_top_5_by_seconds(client, auth_headers, db):
     res = client.get("/stats/categories?window=today", headers=auth_headers)
     cats = res.json()["categories"]
     assert cats[0]["category"] == "Just Chatting"
-    assert cats[0]["seconds"] == 180
+    assert cats[0]["seconds"] == 30
     assert len(cats) == 3
 
 

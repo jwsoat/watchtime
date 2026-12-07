@@ -24,6 +24,10 @@ def test_health_still_open(client):
     # / and /tv require routes; /health stays unauthenticated
     res = client.get("/health")
     assert res.status_code == 200
+    assert res.json()["interval"] == 10
+    assert "Content-Security-Policy" in res.headers
+    assert "script-src 'self'" in res.headers["Content-Security-Policy"]
+    assert "unsafe-eval" not in res.headers["Content-Security-Policy"]
 
 
 def test_twitch_returns_html(client):
@@ -42,6 +46,8 @@ def test_settings_returns_html(client):
     res = client.get("/settings")
     assert res.status_code == 200
     assert res.headers["content-type"].startswith("text/html")
+    assert 'value="mobile-android"' in res.text
+    assert "onerror=" not in res.text
 
 
 def test_mobile_android_returns_html(client):

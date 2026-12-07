@@ -25,11 +25,18 @@ _VIDEO_TYPES = {"episode", "movie", "clip", "trailer"}
 _ACTIVE_STATES = {"playing", "buffering"}
 
 
+def _connect(db_path: str):
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
 def _read_config(db_path: str):
     """Return (base_url, token, channel_from_studio) from plex_config, or
     (None, None, False) when missing/unset."""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = _connect(db_path)
         try:
             row = conn.execute(
                 "SELECT base_url, token, channel_from_studio FROM plex_config WHERE id = 1"
@@ -153,7 +160,7 @@ def _rows_from_sessions(payload: dict, now: int, channel_from_studio: bool = Fal
 def _insert(db_path: str, rows):
     if not rows:
         return
-    conn = sqlite3.connect(db_path)
+    conn = _connect(db_path)
     try:
         conn.executemany(
             "INSERT INTO media_heartbeats "
@@ -180,7 +187,7 @@ def _apply_remaps(db_path: str, remaps: dict):
     fresh = {old: new for old, new in remaps.items() if (old, new) not in _APPLIED_REMAPS}
     if not fresh:
         return
-    conn = sqlite3.connect(db_path)
+    conn = _connect(db_path)
     try:
         for old, new in fresh.items():
             conn.execute(

@@ -2,6 +2,16 @@
 // plex). The platform is taken from the URL path (/x, /facebook, ...), and all
 // data comes from /stats/media/{platform}/*.
 
+function escapeHtml(str) {
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+function stripBrokenImages(root) {
+  root.querySelectorAll("img").forEach((img) => {
+    img.addEventListener("error", () => img.remove(), { once: true });
+  });
+}
+
 const PLATFORM = (location.pathname.replace(/^\//, "").split("/")[0] || "x");
 
 const PLATFORM_META = {
@@ -200,13 +210,14 @@ async function updateTopChannels() {
     const display = c.display_name || c.channel;
     row.innerHTML = `
       <div class="rank mono">#${i + 1}</div>
-      <div class="avatar" style="background:${avatarColor(c.channel)}">${display[0].toUpperCase()}<img src="/avatars/${PLATFORM}/${encodeURIComponent(c.channel)}" alt="" onerror="this.remove()"></div>
-      <div class="name">${display}</div>
+      <div class="avatar" style="background:${avatarColor(c.channel)}">${escapeHtml(display[0].toUpperCase())}<img src="/avatars/${encodeURIComponent(PLATFORM)}/${encodeURIComponent(c.channel)}" alt=""></div>
+      <div class="name">${escapeHtml(display)}</div>
       <div class="value mono">${fmtDuration(c.seconds)}</div>
       <div class="bar"><span style="width:${(c.seconds / max * 100).toFixed(1)}%"></span></div>
     `;
     root.appendChild(row);
   });
+  stripBrokenImages(root);
   if (channels.length === 0) root.innerHTML = '<div style="color:var(--muted)">No data yet.</div>';
 }
 
@@ -222,7 +233,7 @@ async function updateTopVideos() {
     row.innerHTML = `
       <div class="rank mono">#${i + 1}</div>
       <div class="avatar" style="background:${avatarColor(v.title)}">▶</div>
-      <div class="name">${v.title}</div>
+      <div class="name">${escapeHtml(v.title)}</div>
       <div class="value mono">${fmtDuration(v.seconds)}</div>
       <div class="bar"><span style="width:${(v.seconds / max * 100).toFixed(1)}%"></span></div>
     `;
