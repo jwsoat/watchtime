@@ -37,5 +37,101 @@ $("save").addEventListener("click", async () => {
   setTimeout(() => { msg.textContent = ""; }, 2000);
 });
 
+function setOtherStatus(text, isError) {
+  const msg = $("otherSiteStatus");
+  msg.textContent = text || "";
+  msg.className = isError ? "status-msg error" : "status-msg";
+}
+
+function renderOtherSites(status) {
+  const root = $("otherSites");
+  root.replaceChildren();
+  const tracked = status?.tracked || [];
+  const pending = status?.pending || [];
+  if (!tracked.length && !pending.length) {
+    root.textContent = "No sites yet.";
+    return;
+  }
+  for (const domain of tracked) {
+    const row = document.createElement("div");
+    row.className = "site-row";
+    const name = document.createElement("span");
+    name.textContent = domain;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Remove";
+    btn.addEventListener("click", () => removeOtherSite(domain));
+    row.append(name, btn);
+    root.append(row);
+  }
+  for (const domain of pending) {
+    const row = document.createElement("div");
+    row.className = "site-row";
+    const name = document.createElement("span");
+    name.textContent = domain;
+    const tag = document.createElement("span");
+    tag.className = "pending-tag";
+    tag.textContent = "needs permission";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Grant access";
+    btn.addEventListener("click", () => grantOtherSite(domain));
+    row.append(name, tag, btn);
+    root.append(row);
+  }
+}
+
+async function refreshOtherSites() {
+  try {
+    const status = await chrome.runtime.sendMessage({ type: "other-sites-sync" });
+    renderOtherSites(status);
+  } catch (err) {
+    setOtherStatus("Could not read the site list.", true);
+  }
+}
+
+// permissions.request has to run in this click handler. Awaiting anything
+// before it drops Chrome's user-gesture bit and the prompt is rejected.
+async function grantOtherSite(raw) {
+  const domain = normalizeOtherSite(raw);
+  const err = otherSiteError(domain);
+  if (err) {
+    setOtherStatus(err, true);
+    return;
+  }
+  let granted = false;
+  try {
+    granted = await chrome.permissions.request({ origins: otherSiteOrigins(domain) });
+  } catch (e) {
+    setOtherStatus("Chrome did not show the permission prompt. Use the Add button on this page.", true);
+    return;
+  }
+  if (!granted) {
+    setOtherStatus("Permission was not granted.", true);
+    return;
+  }
+  const status = await chrome.runtime.sendMessage({ type: "other-site-granted", domain });
+  renderOtherSites(status);
+  setOtherStatus(`Tracking ${domain}.`);
+}
+
+async function removeOtherSite(domain) {
+  const status = await chrome.runtime.sendMessage({ type: "other-site-remove", domain });
+  renderOtherSites(status);
+  setOtherStatus(`Removed ${domain}.`);
+}
+
+$("addOtherSite").addEventListener("click", async () => {
+  await grantOtherSite($("otherSiteInput").value);
+  if (!$("otherSiteStatus").classList.contains("error")) {
+    $("otherSiteInput").value = "";
+  }
+});
+
+$("otherSiteInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("addOtherSite").click();
+});
+
 load();
+refreshOtherSites();
 setInterval(refreshQueue, 10_000);

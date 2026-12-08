@@ -45,8 +45,21 @@ SQLITE_BUSY_MS = 30000
 # discriminator. X/Twitter, Facebook, Instagram and TikTok are tracked by the
 # browser extension; Plex is tracked server-side by polling a Plex Media
 # Server; mobile-android is the phone app (channel = foreground app name, or
-# the media-notification creator when one is available).
-MEDIA_PLATFORMS = {"x", "facebook", "instagram", "plex", "tiktok", "mobile-android"}
+# the media-notification creator when one is available). `other` is opt-in
+# HTML5 playback on sites the owner adds (Nebula, Trilogy, …): one platform,
+# with `channel` = creator (or the domain when no creator is on the page)
+# and `site` = the domain.
+MEDIA_PLATFORMS = {"x", "facebook", "instagram", "plex", "tiktok", "mobile-android", "other"}
+_MEDIA_PLATFORM_PATTERN = "^(" + "|".join(sorted(MEDIA_PLATFORMS)) + ")$"
+# Sentinel in CREATE sql. Bump this when a new platform joins a CHECK().
+_PLATFORM_CHECK_SENTINEL = "'other'"
+_MEDIA_PLATFORM_CHECK = (
+    "CHECK(platform IN ('x','facebook','instagram','plex','tiktok','mobile-android','other'))"
+)
+_CREATOR_PLATFORM_CHECK = (
+    "CHECK(platform IN ('twitch','youtube','x','facebook','instagram','plex',"
+    "'tiktok','mobile-android','other'))"
+)
 
 CONTENT_SECURITY_POLICY = (
     "default-src 'self'; "
@@ -191,6 +204,11 @@ def mobile_android_page():
     return _serve_html(STATIC_DIR / "media.html")
 
 
+@app.get("/other", include_in_schema=False)
+def other_page():
+    return _serve_html(STATIC_DIR / "media.html")
+
+
 @app.get("/settings", include_in_schema=False)
 def settings_page():
     return _serve_html(STATIC_DIR / "settings.html")
@@ -203,7 +221,8 @@ def settings_page():
 # taken from the phone's media notification (resolved to a YouTube handle
 # at ingest when a YouTube API key is configured).
 ALL_PLATFORMS = (
-    "twitch", "youtube", "x", "facebook", "instagram", "plex", "tiktok", "mobile-android",
+    "twitch", "youtube", "x", "facebook", "instagram", "plex", "tiktok",
+    "mobile-android", "other",
 )
 _CREATOR_PLATFORM_PATTERN = "^(" + "|".join(ALL_PLATFORMS) + ")$"
 
@@ -214,13 +233,13 @@ def _ensure_platform_checks(conn):
     constraint, so the table is rebuilt (create *_new, INSERT SELECT, drop,
     rename, recreate indexes — old indexes drop with the table). Idempotent:
     reads the stored CREATE sql from sqlite_master and looks for the newest
-    sentinel platform ('mobile-android' here). Uses positional row access so
+    sentinel platform ('other' here). Uses positional row access so
     it works with either row_factory."""
     specs = [
         ("media_heartbeats", "CREATE TABLE media_heartbeats_new (\n"
          "                id           INTEGER PRIMARY KEY AUTOINCREMENT,\n"
          "                ts           INTEGER NOT NULL,\n"
-         "                platform     TEXT    NOT NULL CHECK(platform IN ('x','facebook','instagram','plex','tiktok','mobile-android')),\n"
+         f"                platform     TEXT    NOT NULL {_MEDIA_PLATFORM_CHECK},\n"
          "                channel      TEXT    NOT NULL,\n"
          "                title        TEXT,\n"
          "                video_id     TEXT,\n"
@@ -228,14 +247,16 @@ def _ensure_platform_checks(conn):
          "                tab_visible  INTEGER NOT NULL CHECK(tab_visible IN (0,1)),\n"
          "                media_user   TEXT,\n"
          "                display_name TEXT,\n"
-         "                client_id    TEXT    NOT NULL\n"
+         "                client_id    TEXT    NOT NULL,\n"
+         "                site         TEXT\n"
          "            )",
          ["CREATE INDEX IF NOT EXISTS idx_media_platform_ts ON media_heartbeats(platform, ts)",
-          "CREATE INDEX IF NOT EXISTS idx_media_platform_channel_ts ON media_heartbeats(platform, channel, ts)"]),
+          "CREATE INDEX IF NOT EXISTS idx_media_platform_channel_ts ON media_heartbeats(platform, channel, ts)",
+          "CREATE INDEX IF NOT EXISTS idx_media_platform_site ON media_heartbeats(platform, site)"]),
         ("creator_aliases", "CREATE TABLE creator_aliases_new (\n"
          "                id       INTEGER PRIMARY KEY AUTOINCREMENT,\n"
          "                group_id INTEGER NOT NULL,\n"
-         "                platform TEXT NOT NULL CHECK(platform IN ('twitch','youtube','x','facebook','instagram','plex','tiktok','mobile-android')),\n"
+         f"                platform TEXT NOT NULL {_CREATOR_PLATFORM_CHECK},\n"
          "                channel  TEXT NOT NULL,\n"
          "                UNIQUE(platform, channel)\n"
          "            )",
@@ -246,7 +267,7 @@ def _ensure_platform_checks(conn):
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
             (table,),
         ).fetchone()
-        if not row or "'mobile-android'" in (row[0] or ""):
+        if not row or _PLATFORM_CHECK_SENTINEL in (row[0] or ""):
             continue
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
         conn.execute(create_sql)
@@ -258,6 +279,18 @@ def _ensure_platform_checks(conn):
         conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
         for idx in index_sqls:
             conn.execute(idx)
+
+
+def _ensure_site_column(conn):
+    """media_heartbeats.site holds the domain for platform 'other'.
+
+    The CHECK rebuild above includes the column. This covers a database whose
+    platform CHECK already mentions 'other' but never gained the column."""
+    if not _table_exists(conn, "media_heartbeats"):
+        return
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(media_heartbeats)")}
+    if "site" not in cols:
+        conn.execute("ALTER TABLE media_heartbeats ADD COLUMN site TEXT")
 
 
 def _table_exists(conn, name: str) -> bool:
@@ -342,6 +375,12 @@ def migrate_db(conn):
                 )
     if _table_exists(conn, "media_heartbeats") and _table_exists(conn, "creator_aliases"):
         _ensure_platform_checks(conn)
+    if _table_exists(conn, "media_heartbeats"):
+        _ensure_site_column(conn)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS other_sites ("
+        "domain TEXT PRIMARY KEY, created_at INTEGER NOT NULL)"
+    )
     if _table_exists(conn, "channel_links") and _table_exists(conn, "creator_aliases"):
         _migrate_channel_links_to_creators(conn)
     if _table_exists(conn, "home_assistant_entity_users"):
@@ -640,7 +679,7 @@ def _init_schema(conn):
             CREATE TABLE IF NOT EXISTS media_heartbeats (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts           INTEGER NOT NULL,
-                platform     TEXT    NOT NULL CHECK(platform IN ('x','facebook','instagram','plex','tiktok','mobile-android')),
+                platform     TEXT    NOT NULL CHECK(platform IN ('x','facebook','instagram','plex','tiktok','mobile-android','other')),
                 channel      TEXT    NOT NULL,
                 title        TEXT,
                 video_id     TEXT,
@@ -648,12 +687,19 @@ def _init_schema(conn):
                 tab_visible  INTEGER NOT NULL CHECK(tab_visible IN (0,1)),
                 media_user   TEXT,
                 display_name TEXT,
-                client_id    TEXT    NOT NULL
+                client_id    TEXT    NOT NULL,
+                site         TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_media_platform_ts
                 ON media_heartbeats(platform, ts);
             CREATE INDEX IF NOT EXISTS idx_media_platform_channel_ts
                 ON media_heartbeats(platform, channel, ts);
+            CREATE INDEX IF NOT EXISTS idx_media_platform_site
+                ON media_heartbeats(platform, site);
+            CREATE TABLE IF NOT EXISTS other_sites (
+                domain     TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS channel_links (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 twitch_channel  TEXT NOT NULL,
@@ -667,7 +713,7 @@ def _init_schema(conn):
             CREATE TABLE IF NOT EXISTS creator_aliases (
                 id       INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id INTEGER NOT NULL,
-                platform TEXT NOT NULL CHECK(platform IN ('twitch','youtube','x','facebook','instagram','plex','tiktok','mobile-android')),
+                platform TEXT NOT NULL CHECK(platform IN ('twitch','youtube','x','facebook','instagram','plex','tiktok','mobile-android','other')),
                 channel  TEXT NOT NULL,
                 UNIQUE(platform, channel)
             );
@@ -831,7 +877,7 @@ class YoutubeHeartbeatBatch(BaseModel):
 
 class MediaHeartbeat(BaseModel):
     ts: int = Field(..., description="Unix seconds, UTC")
-    platform: str = Field(..., pattern="^(x|facebook|instagram|plex|tiktok|mobile-android)$")
+    platform: str = Field(..., pattern=_MEDIA_PLATFORM_PATTERN)
     channel: str = Field(..., min_length=1, max_length=128)
     title: Optional[str] = Field(default=None, max_length=512)
     video_id: Optional[str] = Field(default=None, max_length=128)
@@ -840,6 +886,8 @@ class MediaHeartbeat(BaseModel):
     client_id: str = Field(..., min_length=1, max_length=64)
     media_user: Optional[str] = Field(default=None, max_length=128)
     display_name: Optional[str] = Field(default=None, max_length=128)
+    # Domain for platform "other" (nebula.tv). Ignored for the built-in sources.
+    site: Optional[str] = Field(default=None, max_length=512)
 
 
 class MediaHeartbeatBatch(BaseModel):
@@ -883,6 +931,10 @@ class CreatorAlias(BaseModel):
     label: str = Field(..., min_length=1, max_length=128)
     platform: str = Field(..., pattern=_CREATOR_PLATFORM_PATTERN)
     channel: str = Field(..., min_length=1, max_length=128)
+
+
+class OtherSiteIn(BaseModel):
+    domain: str = Field(..., min_length=1, max_length=512)
 
 
 # ---------- Endpoints ----------
@@ -1106,21 +1158,85 @@ def _android_handle_resolver():
     return _android_resolver
 
 
+# Domains the extension already tracks as their own platform. The opt-in list
+# refuses these so a Nebula-style grant cannot double-count YouTube or Twitch.
+_BUILTIN_SITE_SUFFIXES = (
+    "twitch.tv",
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "x.com",
+    "twitter.com",
+    "facebook.com",
+    "fb.watch",
+    "instagram.com",
+    "tiktok.com",
+)
+_SITE_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+def _normalize_site(raw: Optional[str]) -> Optional[str]:
+    """Turn a pasted URL or host into a lowercase registrable-style domain.
+
+    Returns None when the text is not a domain. Strips a scheme, path, port,
+    userinfo and a leading www. Does not guess a public suffix: player.nebula.tv
+    stays player.nebula.tv, and the extension sends the top page's host.
+    """
+    if not raw:
+        return None
+    s = raw.strip().lower()
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", s)
+    s = s.split("/")[0].split("?")[0].split("#")[0]
+    if "@" in s:
+        s = s.rsplit("@", 1)[-1]
+    if s.startswith("["):
+        return None
+    s = s.split(":")[0].strip(".")
+    if s.startswith("www."):
+        s = s[4:]
+    if not s or len(s) > 253 or not _SITE_RE.fullmatch(s):
+        return None
+    return s
+
+
+def _is_builtin_site(site: str) -> bool:
+    return any(site == base or site.endswith("." + base) for base in _BUILTIN_SITE_SUFFIXES)
+
+
+def _require_other_site(raw: str) -> str:
+    site = _normalize_site(raw)
+    if not site:
+        raise HTTPException(status_code=400, detail="Enter a domain like nebula.tv")
+    if _is_builtin_site(site):
+        raise HTTPException(
+            status_code=400,
+            detail="That site already has its own platform",
+        )
+    return site
+
+
 @app.post("/media/heartbeats", dependencies=[Depends(require_api_key)])
 def media_heartbeats_batch(batch: MediaHeartbeatBatch):
     """Ingest heartbeats for the generic video sources (x, facebook, instagram,
-    plex). Each heartbeat carries its own `platform` so a single extension queue
-    can serve all browser-tracked sources.
+    plex, tiktok, mobile-android, other). Each heartbeat carries its own
+    `platform` so a single extension queue can serve all browser-tracked sources.
 
     mobile-android beats carry the creator's display name from the phone's
     media notification; it is resolved to the channel's YouTube @handle (same
     cache as the Home Assistant poller) so those sessions merge with
     browser-tracked playback. Names on the app-label blocklist are left as-is,
-    and when resolution fails the display name is kept."""
+    and when resolution fails the display name is kept.
+
+    `other` beats are HTML5 playback on an opt-in site. `site` is the domain,
+    `channel` is the creator name when the page has one (else the domain),
+    and `title` / `display_name` are untrusted page text stored as-is.
+    """
     rows = []
     for hb in batch.heartbeats:
-        channel = hb.channel.lower()
+        channel = " ".join(hb.channel.lower().split())
         display_name = hb.display_name
+        title = hb.title
+        site = None
         if hb.platform == "mobile-android":
             # Preserve the phone's human-readable label in display_name so the
             # dashboard can show "Quality Highlights" even when channel has
@@ -1131,18 +1247,24 @@ def media_heartbeats_batch(batch: MediaHeartbeatBatch):
                 resolver = _android_handle_resolver()
                 if resolver is not None:
                     channel = resolver(channel) or channel
+        if isinstance(display_name, str):
+            display_name = " ".join(display_name.split()) or None
+        if hb.platform == "other":
+            if isinstance(title, str):
+                title = " ".join(title.split()) or None
+            site = _normalize_site(hb.site) or _normalize_site(hb.channel)
         rows.append((
-            hb.ts, hb.platform, channel, hb.title, hb.video_id,
+            hb.ts, hb.platform, channel, title, hb.video_id,
             hb.state, int(hb.tab_visible),
             hb.media_user.lower() if hb.media_user else None,
-            display_name, hb.client_id,
+            display_name, hb.client_id, site,
         ))
     with db() as conn:
         conn.executemany(
             "INSERT INTO media_heartbeats "
             "(ts, platform, channel, title, video_id, state, tab_visible, "
-            "media_user, display_name, client_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "media_user, display_name, client_id, site) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
     return {"ok": True, "stored": len(rows)}
@@ -1395,7 +1517,7 @@ def media_stats_now(platform: str, user: Optional[str] = None):
     user_sql, user_params = _media_user_clause(user)
     with db() as conn:
         row = conn.execute(f"""
-            SELECT channel, title, media_user, display_name, state
+            SELECT channel, title, media_user, display_name, state, site
             FROM media_heartbeats
             WHERE platform = ? AND ts >= ? {user_sql}
             ORDER BY ts DESC LIMIT 1
@@ -1411,7 +1533,95 @@ def media_stats_now(platform: str, user: Optional[str] = None):
         "title": row["title"],
         "media_user": row["media_user"],
         "state": row["state"],
+        "site": row["site"],
     }
+
+
+_OTHER_SITE_EXPR = "COALESCE(NULLIF(site, ''), channel)"
+_SITE_TOP_N = 8
+
+
+def _other_sites_breakdown(since: int, include_passive: bool, user: Optional[str]):
+    """Per-domain watch time for platform 'other', with the top creators and
+    titles inside each domain. Seconds are count * interval, same as every
+    other stats endpoint. Detail comes from raw heartbeats (titles are not
+    kept in the daily rollup)."""
+    state_filter = "" if include_passive else "AND state = 'active'"
+    user_sql, user_params = _media_user_clause(user)
+    params = (since, *user_params)
+    where = f"platform = 'other' AND ts >= ? {state_filter} {user_sql}"
+    with db() as conn:
+        site_rows = conn.execute(f"""
+            SELECT {_OTHER_SITE_EXPR} AS site, COUNT(*) AS n
+            FROM media_heartbeats
+            WHERE {where}
+            GROUP BY {_OTHER_SITE_EXPR}
+            ORDER BY n DESC
+        """, params).fetchall()
+        creator_rows = conn.execute(f"""
+            SELECT {_OTHER_SITE_EXPR} AS site, channel, COUNT(*) AS n
+            FROM media_heartbeats
+            WHERE {where}
+            GROUP BY {_OTHER_SITE_EXPR}, channel
+        """, params).fetchall()
+        title_rows = conn.execute(f"""
+            SELECT {_OTHER_SITE_EXPR} AS site, title, channel, COUNT(*) AS n
+            FROM media_heartbeats
+            WHERE {where} AND title IS NOT NULL AND title != ''
+            GROUP BY {_OTHER_SITE_EXPR}, title, channel
+        """, params).fetchall()
+        names = _media_display_names(conn, "other")
+    creators_by_site = {}
+    for row in creator_rows:
+        creators_by_site.setdefault(row["site"], []).append(row)
+    titles_by_site = {}
+    for row in title_rows:
+        titles_by_site.setdefault(row["site"], []).append(row)
+    sites = []
+    for row in site_rows:
+        creators = sorted(
+            creators_by_site.get(row["site"], []), key=lambda c: c["n"], reverse=True,
+        )[:_SITE_TOP_N]
+        titles = sorted(
+            titles_by_site.get(row["site"], []), key=lambda c: c["n"], reverse=True,
+        )[:_SITE_TOP_N]
+        sites.append({
+            "site": row["site"],
+            "seconds": _seconds_from_count(row["n"]),
+            "creators": [
+                {
+                    "channel": c["channel"],
+                    "display_name": names.get(c["channel"]),
+                    "seconds": _seconds_from_count(c["n"]),
+                }
+                for c in creators
+            ],
+            "titles": [
+                {
+                    "title": t["title"],
+                    "channel": t["channel"],
+                    "display_name": names.get(t["channel"]),
+                    "seconds": _seconds_from_count(t["n"]),
+                }
+                for t in titles
+            ],
+        })
+    return {"interval_seconds": HEARTBEAT_INTERVAL, "sites": sites}
+
+
+@app.get("/stats/media/{platform}/sites", dependencies=[Depends(require_api_key)])
+def media_stats_sites(
+    platform: str,
+    window: str = "today",
+    include_passive: bool = True,
+    user: Optional[str] = None,
+):
+    """Per-site totals for Other streaming, plus top titles and creators on
+    each site. Other platforms have no site dimension."""
+    _validate_media_platform(platform)
+    if platform != "other":
+        raise HTTPException(status_code=404, detail="sites breakdown is only available for other")
+    return _other_sites_breakdown(_window_since(window), include_passive, user)
 
 
 def _seconds_from_count(n: int) -> int:
@@ -1652,6 +1862,41 @@ def test_plex_config():
         return {"ok": True, "sessions": sessions}
     except Exception as err:
         raise HTTPException(status_code=502, detail=f"Plex unreachable: {err}")
+
+
+@app.get("/settings/other-sites", dependencies=[Depends(require_api_key)])
+def list_other_sites():
+    """Opt-in domains tracked as Other streaming. The extension mirrors this
+    list and asks Chrome for host access per domain."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT domain, created_at FROM other_sites ORDER BY domain"
+        ).fetchall()
+    return {
+        "sites": [{"domain": r["domain"], "created_at": r["created_at"]} for r in rows]
+    }
+
+
+@app.post("/settings/other-sites", dependencies=[Depends(require_api_key)])
+def add_other_site(body: OtherSiteIn):
+    domain = _require_other_site(body.domain)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO other_sites (domain, created_at) VALUES (?, ?) "
+            "ON CONFLICT(domain) DO NOTHING",
+            (domain, int(time.time())),
+        )
+    return {"ok": True, "domain": domain}
+
+
+@app.delete("/settings/other-sites/{domain}", dependencies=[Depends(require_api_key)])
+def delete_other_site(domain: str):
+    domain = _require_other_site(domain)
+    with db() as conn:
+        cur = conn.execute("DELETE FROM other_sites WHERE domain = ?", (domain,))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="site not in the list")
+    return {"ok": True, "domain": domain}
 
 
 @app.get("/settings/creator-links", dependencies=[Depends(require_api_key)])
@@ -2181,7 +2426,7 @@ def stats_now(user: Optional[str] = None, platform: str = "twitch"):
             for p in sorted(MEDIA_PLATFORMS):
                 m_sql, m_params = _media_user_clause(users.get(p))
                 m_row = conn.execute(f"""
-                    SELECT ts, channel, title, media_user, display_name
+                    SELECT ts, channel, title, media_user, display_name, site
                     FROM media_heartbeats
                     WHERE platform = ? AND ts >= ? AND state = 'active' {m_sql}
                     ORDER BY ts DESC LIMIT 1
@@ -2195,6 +2440,7 @@ def stats_now(user: Optional[str] = None, platform: str = "twitch"):
                         "title": m_row["title"],
                         "twitch_user": m_row["media_user"],
                         "display_name": m_row["display_name"],
+                        "site": m_row["site"],
                     })
             if not candidates:
                 return {"now": None}
@@ -2910,7 +3156,9 @@ EXPORT_TABLES = {
     "media_heartbeats": [
         "id", "ts", "platform", "channel", "title", "video_id",
         "state", "tab_visible", "media_user", "display_name", "client_id",
+        "site",
     ],
+    "other_sites": ["domain", "created_at"],
     "channel_links": ["id", "twitch_channel", "youtube_channel"],
     "creator_groups": ["id", "label"],
     "creator_aliases": ["id", "group_id", "platform", "channel"],

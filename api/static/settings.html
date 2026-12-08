@@ -39,6 +39,7 @@
         <a href="/facebook">Facebook</a>
         <a href="/instagram">Instagram</a>
         <a href="/plex">Plex</a>
+        <a href="/other">Other</a>
         <a href="/settings" class="active">Settings</a>
       </nav>
     </div>
@@ -102,6 +103,7 @@
           <option value="instagram">Instagram</option>
           <option value="plex">Plex</option>
           <option value="tiktok">TikTok</option>
+          <option value="other">Other streaming</option>
         </select>
         <input id="input-avatar-channel" type="text" placeholder="Channel handle" list="channel-suggestions" autocomplete="off" style="flex:1;min-width:120px">
         <datalist id="channel-suggestions"></datalist>
@@ -256,14 +258,43 @@
       </div>
     </div>
 
+    <div class="card" style="max-width:640px; margin-bottom:16px">
+      <h2>Other streaming</h2>
+      <p style="color:var(--muted); font-size:13px; margin:8px 0 16px">
+        Track watch time on sites that are not built in, such as
+        <code>nebula.tv</code> or <code>trilogyplus.com</code>. Every site you
+        add counts under one category, Other streaming — not its own page.
+        The extension does not ask for access to all sites. Chrome only grants
+        a site when you click <strong>Grant access</strong> in the extension
+        options (toolbar icon → Watchtime Logger).
+      </p>
+      <table>
+        <thead>
+          <tr><th>Domain</th><th></th></tr>
+        </thead>
+        <tbody id="other-sites-tbody"></tbody>
+      </table>
+      <form id="add-other-site-form" class="add-row" style="align-items:center">
+        <input id="input-other-site" type="text" placeholder="nebula.tv" autocomplete="off" style="flex:1;min-width:180px">
+        <button type="submit">Add site</button>
+      </form>
+      <div id="other-site-status" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>
+    </div>
+
     <div class="card" style="max-width:640px">
       <h2>Creator links</h2>
       <p style="color:var(--muted); font-size:13px; margin:8px 0 16px">
         Link the same creator's channels across platforms (Twitch, YouTube, X,
-        Facebook, Instagram, TikTok, Plex, Android) under one name. Watching
-        that creator on any linked platform rolls up into a single combined
-        row on the merged dashboard. Add each platform's channel using the
-        same creator name.
+        Facebook, Instagram, TikTok, Plex, Android, Other streaming) under one
+        name. Watching that creator on any linked platform rolls up into a
+        single combined row on the merged dashboard. Add each platform's
+        channel using the same creator name.
+      </p>
+      <p style="color:var(--muted); font-size:13px; margin:0 0 16px">
+        For Other streaming, the channel is the creator name the extension read
+        from the page (or the domain, such as <code>nebula.tv</code>, when the
+        page had no creator). Link that value to the creator's YouTube channel
+        to merge them.
       </p>
       <p style="color:var(--muted); font-size:13px; margin:0 0 16px">
         Android heartbeats are stored as platform <code>mobile-android</code>.
@@ -294,6 +325,7 @@
           <option value="plex">Plex</option>
           <option value="tiktok">TikTok</option>
           <option value="mobile-android">Android</option>
+          <option value="other">Other streaming</option>
         </select>
         <input id="input-creator-channel" type="text" placeholder="Channel, app, or creator" list="creator-channel-suggestions" autocomplete="off" style="flex:1;min-width:120px">
         <datalist id="creator-channel-suggestions"></datalist>

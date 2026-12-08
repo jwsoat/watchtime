@@ -1,7 +1,8 @@
 # Watchtime Tracker
 
 Personal watch time logger for **Twitch**, **YouTube**, **X (Twitter)**,
-**Facebook**, **Instagram** and **Plex**. A browser extension sends heartbeats
+**Facebook**, **Instagram**, **Plex**, and any other streaming site you opt
+into. A browser extension sends heartbeats
 to a self-hosted API, which stores them in SQLite and serves a multi-platform
 dashboard. Plex is tracked server-side by polling a Plex Media Server, so it
 captures playback on every device, not just the browser. Android app usage is
@@ -13,7 +14,8 @@ Live at **stats.jwsoat.co.nz**.
 ## How it works
 
 The extension runs a heartbeat timer on twitch.tv, youtube.com, x.com,
-facebook.com, instagram.com and tiktok.com pages. Every tick (~10s), if a video is playing,
+facebook.com, instagram.com, tiktok.com, and any extra streaming site you add
+(see **Other streaming** below). Every tick (~10s), if a video is playing,
 it records:
 
 - channel name
@@ -39,11 +41,12 @@ Four views behind an API key gate:
 | `/twitch` | Twitch-only — channels, categories, daily chart |
 | `/youtube` | YouTube-only — channels, videos, daily chart |
 | `/x` `/facebook` `/instagram` `/tiktok` `/plex` `/mobile-android` | Per-source — top accounts, top videos, daily chart |
+| `/other` | **Other streaming** — one page for every opted-in site: per-site totals, top titles and creators on each site |
 | `/tv` | Ambient scoreboard with rotating panels (point a spare display here) |
-| `/settings` | Accounts, channel links, avatars, data management, Google Drive backup |
+| `/settings` | Accounts, creator links, other-streaming sites, avatars, data management, Google Drive backup |
 
 **Merged view** ranks creators across **all** platforms in two columns (odd
-ranks left, even right, up to 40 total). Platform badges (TW/YT/X/FB/IG/TT/PLEX/DROID)
+ranks left, even right, up to 40 total). Platform badges (TW/YT/X/FB/IG/TT/PLEX/DROID/OTH)
 indicate source. Channels linked as the same creator (see **Creator links** in
 Settings) roll up into a single combined row — e.g. watching the same creator on
 YouTube and Plex counts as one.
@@ -86,6 +89,34 @@ Open twitch.tv or youtube.com, watch something, verify:
 ```bash
 curl -H "X-API-Key: $API_KEY" https://stats.jwsoat.co.nz/stats/today
 ```
+
+#### Other streaming
+
+Sites such as nebula.tv and trilogyplus.com are not built in, and the
+extension does not ask for access to every website. Watch time on the sites
+you add is stored as one platform, `other`, and shown on `/other`.
+
+1. Click the extension's toolbar icon to open its options.
+2. Under **Other streaming**, type a domain (`nebula.tv`) and click **Add**.
+3. Accept Chrome's permission prompt. That grants the extension access to
+   that domain only (and its subdomains), not the rest of the web.
+4. Watch a video on the site. The extension counts an unmuted, on-screen
+   HTML5 `<video>` (including one inside an open shadow root or a same-site
+   iframe) and ignores muted, tiny, or very short previews and ads.
+5. The domain, the video title, and a creator name (from the page's JSON-LD
+   author, `author` meta, or `og:title` / document title) show up on `/other`
+   and in the merged rankings.
+
+The same list is on the dashboard under **Settings → Other streaming**.
+Adding a domain there saves it, but Chrome will only show the permission
+prompt from the extension options — open them and click **Grant access**
+next to the new site. Removing a site in either place drops the permission
+the next time the extension syncs (about every 30 seconds, or when you open
+the options page).
+
+To merge a Nebula creator with their YouTube channel, use **Settings →
+Creator links**, choose **Other streaming**, and enter the creator name the
+dashboard shows (or the domain, when the page had no creator).
 
 ### 3. Android (native APK — preferred)
 
@@ -146,7 +177,7 @@ All `/stats/*`, `/heartbeat*`, and `/settings/*` require `X-API-Key` header.
 | POST | `/heartbeat` | Single Twitch heartbeat |
 | POST | `/heartbeats` | Batched Twitch heartbeats |
 | POST | `/youtube/heartbeats` | Batched YouTube heartbeats |
-| POST | `/media/heartbeats` | Batched heartbeats for x / facebook / instagram / tiktok / plex / mobile-android (each carries its own `platform`) |
+| POST | `/media/heartbeats` | Batched heartbeats for x / facebook / instagram / tiktok / plex / mobile-android / other (each carries its own `platform`; `other` also sends `site`) |
 
 ### Twitch stats
 
@@ -184,7 +215,8 @@ All `/stats/*`, `/heartbeat*`, and `/settings/*` require `X-API-Key` header.
 
 `{platform}` is one of `x`, `facebook`, `instagram`, `tiktok`, `plex`,
 `mobile-android` (Android app usage; `channel` = app name, `media_user` always
-null — see **Android (Tasker)** under Setup).
+null — see **Android (Tasker)** under Setup), or `other` (opt-in streaming
+sites; `channel` = creator name or the domain, `site` = domain).
 
 | Method | Path | Notes |
 |--------|------|-------|
@@ -196,6 +228,7 @@ null — see **Android (Tasker)** under Setup).
 | GET | `/stats/media/{platform}/videos` | Video/post rankings |
 | GET | `/stats/media/{platform}/now` | Currently watching |
 | GET | `/stats/media/{platform}/users` | Known accounts |
+| GET | `/stats/media/other/sites?window=today` | Per-site totals, with top creators and titles on each site |
 
 Add `?include_passive=false` to exclude idle time. Add `?user=<handle>` to
 filter by account. Add `?platform=twitch|youtube` on shared endpoints.
@@ -230,6 +263,9 @@ platforms have no viewer-account linking and are always included).
 | POST | `/settings/user-accounts` | Add account |
 | DELETE | `/settings/user-accounts/{id}` | Remove account |
 | POST | `/settings/user-accounts/auto-link` | Auto-detect pairs from extension |
+| GET | `/settings/other-sites` | Opt-in domains for Other streaming |
+| POST | `/settings/other-sites` | Add a domain (`{"domain":"nebula.tv"}`; a pasted URL is normalized) |
+| DELETE | `/settings/other-sites/{domain}` | Remove a domain |
 
 ### Avatars
 

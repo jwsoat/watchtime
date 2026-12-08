@@ -56,7 +56,7 @@ $("gate-input").addEventListener("keydown", (e) => {
 const PLATFORM_BADGE = {
   twitch: "TW", youtube: "YT", x: "X",
   facebook: "FB", instagram: "IG", plex: "PLEX", tiktok: "TT",
-  "mobile-android": "DROID",
+  "mobile-android": "DROID", other: "OTH",
 };
 
 async function loadCreators() {
@@ -93,7 +93,7 @@ async function loadCreators() {
 const PLATFORM_BADGE_ACCOUNT = {
   twitch: "TW", youtube: "YT", x: "X",
   facebook: "FB", instagram: "IG", plex: "PLEX", tiktok: "TT",
-  "mobile-android": "DROID",
+  "mobile-android": "DROID", other: "OTH",
 };
 
 async function loadAccounts() {
@@ -605,6 +605,49 @@ $("ha-entity-user-form").addEventListener("submit", async (e) => {
   }
 });
 
+async function loadOtherSites() {
+  const { sites } = await apiReq("GET", "/settings/other-sites");
+  const tbody = $("other-sites-tbody");
+  if (!sites.length) {
+    tbody.innerHTML = '<tr><td colspan="2" style="color:var(--muted); padding:12px 0">No sites yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = sites.map(s => `
+    <tr>
+      <td>${escapeHtml(s.domain)}</td>
+      <td><button class="del-btn" data-domain="${escapeHtml(s.domain)}" type="button">Remove</button></td>
+    </tr>
+  `).join("");
+  tbody.querySelectorAll(".del-btn[data-domain]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const domain = btn.getAttribute("data-domain");
+      await apiReq("DELETE", `/settings/other-sites/${encodeURIComponent(domain)}`);
+      loadOtherSites().catch(console.error);
+    });
+  });
+}
+
+$("add-other-site-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const status = $("other-site-status");
+  const domain = $("input-other-site").value.trim();
+  if (!domain) {
+    status.textContent = "Enter a domain like nebula.tv.";
+    return;
+  }
+  status.textContent = "";
+  try {
+    const res = await apiReq("POST", "/settings/other-sites", { domain });
+    $("input-other-site").value = "";
+    status.textContent = `Saved ${res.domain}. Open the Watchtime extension options and click Grant access so Chrome allows that site.`;
+    loadOtherSites().catch(console.error);
+  } catch (err) {
+    status.textContent = err.message.includes("400")
+      ? "That domain is invalid, or it already has its own platform."
+      : `Failed: ${err.message}`;
+  }
+});
+
 async function boot() {
   await Promise.all([
     loadCreators(),
@@ -615,6 +658,7 @@ async function boot() {
     loadPlexConfig(),
     loadHomeAssistantConfig(),
     loadHomeAssistantEntityUsers(),
+    loadOtherSites(),
   ]);
 }
 
