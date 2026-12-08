@@ -377,6 +377,12 @@ def migrate_db(conn):
         _ensure_platform_checks(conn)
     if _table_exists(conn, "media_heartbeats"):
         _ensure_site_column(conn)
+        # Not in _init_schema: that script runs before this column exists on
+        # a database created before the site column, and CREATE INDEX fails.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_platform_site "
+            "ON media_heartbeats(platform, site)"
+        )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS other_sites ("
         "domain TEXT PRIMARY KEY, created_at INTEGER NOT NULL)"
@@ -694,8 +700,6 @@ def _init_schema(conn):
                 ON media_heartbeats(platform, ts);
             CREATE INDEX IF NOT EXISTS idx_media_platform_channel_ts
                 ON media_heartbeats(platform, channel, ts);
-            CREATE INDEX IF NOT EXISTS idx_media_platform_site
-                ON media_heartbeats(platform, site);
             CREATE TABLE IF NOT EXISTS other_sites (
                 domain     TEXT PRIMARY KEY,
                 created_at INTEGER NOT NULL
