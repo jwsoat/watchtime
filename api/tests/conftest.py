@@ -68,13 +68,18 @@ def _clean_youtube_data(app):
 def insert_media_heartbeat(
     db_conn, ts, platform, channel, media_user=None, title=None,
     video_id=None, state="active", tab_visible=1, client_id="test-client",
+    display_name=None, site=None,
 ):
     """Insert a media_heartbeat row directly. Caller must commit."""
     db_conn.execute(
         "INSERT INTO media_heartbeats "
-        "(ts, platform, channel, title, video_id, state, tab_visible, media_user, client_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (ts, platform, channel.lower(), title, video_id, state, tab_visible, media_user, client_id),
+        "(ts, platform, channel, title, video_id, state, tab_visible, "
+        "media_user, display_name, client_id, site) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            ts, platform, channel.lower(), title, video_id, state, tab_visible,
+            media_user, display_name, client_id, site,
+        ),
     )
 
 

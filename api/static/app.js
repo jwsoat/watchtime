@@ -28,7 +28,7 @@ const state = {
 const PLATFORM_BADGE = {
   twitch: "TW", youtube: "YT", x: "X",
   facebook: "FB", instagram: "IG", plex: "PLEX", tiktok: "TT",
-  "mobile-android": "DROID",
+  "mobile-android": "DROID", other: "OTH",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -210,7 +210,7 @@ async function updateHero() {
     $("live-label").textContent = who ? `${who}'s now watching` : "Now watching";
     $("live-channel").textContent = now.display_name || now.channel;
     $("live-title").textContent = now.title || "";
-    $("live-category").textContent = now.category || "";
+    $("live-category").textContent = now.category || now.site || "";
   } else {
     $("live-indicator").classList.add("hidden");
   }

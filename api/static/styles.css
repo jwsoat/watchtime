@@ -276,6 +276,27 @@ body.media-page .pill:hover { border-color: var(--media-accent, var(--purple)); 
 .platform-badge.plex { background: rgba(229,160,13,0.15); color: #e5a00d; }
 .platform-badge.tiktok { background: rgba(255,0,80,0.15); color: #ff0050; }
 .platform-badge.mobile-android { background: rgba(61,220,132,0.15); color: #3ddc84; }
+.platform-badge.other { background: rgba(143,202,156,0.18); color: #8fca9c; }
+.card.span-2 { grid-column: 1 / -1; }
+.site-block { padding: 12px 0; border-bottom: 1px solid var(--border, #2f2f35); }
+.site-block:last-child { border-bottom: none; }
+.site-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+}
+.site-head .name { font-weight: 600; }
+.site-head .value { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.site-sub { margin: 4px 0 0 36px; }
+.site-sub .lbl {
+  font-size: 11px; color: var(--muted); text-transform: uppercase;
+  letter-spacing: 0.06em; margin-top: 8px;
+}
+.site-sub .line {
+  display: flex; justify-content: space-between; gap: 12px;
+  font-size: 13px; padding: 3px 0;
+}
+.site-sub .line span:first-child {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* ---------- Top channels expand / full-table page ---------- */
 .card-head {

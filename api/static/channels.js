@@ -249,7 +249,7 @@ async function refresh() {
 const PLATFORM_BADGES = {
   twitch: "TW", youtube: "YT", x: "X",
   facebook: "FB", instagram: "IG", plex: "PLEX", tiktok: "TT",
-  "mobile-android": "DROID",
+  "mobile-android": "DROID", other: "OTH",
 };
 
 // ---------- Controls ----------
