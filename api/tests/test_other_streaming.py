@@ -327,3 +327,59 @@ def test_platform_check_migration_adds_other_and_site():
     finally:
         conn.close()
         os.unlink(path)
+
+
+def test_init_db_migrates_pre_site_column_database(tmp_path, monkeypatch):
+    """init_db against a 0d46b59 database must not index `site` before the
+    column exists. That CREATE INDEX used to raise OperationalError and the
+    API never finished starting."""
+    import main
+
+    path = tmp_path / "pre13.db"
+    conn = sqlite3.connect(path)
+    conn.execute("""
+        CREATE TABLE media_heartbeats (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts           INTEGER NOT NULL,
+            platform     TEXT    NOT NULL CHECK(platform IN ('x','facebook','instagram','plex','tiktok','mobile-android')),
+            channel      TEXT    NOT NULL,
+            title        TEXT,
+            video_id     TEXT,
+            state        TEXT    NOT NULL CHECK(state IN ('active','passive')),
+            tab_visible  INTEGER NOT NULL CHECK(tab_visible IN (0,1)),
+            media_user   TEXT,
+            display_name TEXT,
+            client_id    TEXT    NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE creator_aliases (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id INTEGER NOT NULL,
+            platform TEXT NOT NULL CHECK(platform IN ('twitch','youtube','x','facebook','instagram','plex','tiktok','mobile-android')),
+            channel  TEXT NOT NULL,
+            UNIQUE(platform, channel)
+        )
+    """)
+    conn.execute(
+        "INSERT INTO media_heartbeats "
+        "(ts, platform, channel, state, tab_visible, client_id) "
+        "VALUES (1, 'x', 'nasa', 'active', 1, 'c')"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(main, "DB_PATH", str(path))
+    main.init_db()
+
+    conn = sqlite3.connect(path)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(media_heartbeats)")}
+        assert "site" in cols
+        idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_media_platform_site'"
+        ).fetchone()
+        assert idx is not None and "site" in idx[0]
+        assert conn.execute("SELECT channel FROM media_heartbeats").fetchone()[0] == "nasa"
+    finally:
+        conn.close()
