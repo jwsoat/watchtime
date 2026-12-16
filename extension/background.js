@@ -125,13 +125,40 @@ async function otherApi(method, path, body) {
   }
 }
 
-async function ensureOtherScript(domain) {
+async function injectOpenTabs(domain) {
+  // registerContentScripts only runs on the next navigation. Tabs already
+  // open on this site stay invisible to the tracker until we inject.
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: otherSiteOrigins(domain) });
+  } catch (err) {
+    return;
+  }
+  await Promise.all(tabs.map(async (tab) => {
+    if (tab.id == null) return;
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        files: ["other-content.js"],
+      });
+    } catch (err) {
+      console.warn("[watchtime] could not inject", domain, err && err.message);
+    }
+  }));
+}
+
+async function activateOtherSite(domain, { inject = false } = {}) {
   const id = otherSiteScriptId(domain);
+  let registered = false;
   try {
     const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [id] });
-    if (existing && existing.length) return;
+    registered = !!(existing && existing.length);
   } catch (err) {}
-  await registerOtherScript(domain);
+  if (!registered) {
+    await registerOtherScript(domain);
+    inject = true;
+  }
+  if (inject) await injectOpenTabs(domain);
 }
 
 async function registerOtherScript(domain) {
@@ -173,15 +200,37 @@ async function otherSitesGranted(domain) {
 }
 
 async function loadOtherSiteState() {
-  const stored = await chrome.storage.local.get(["otherSites", "otherPendingDelete"]);
+  const stored = await chrome.storage.local.get([
+    "otherSites", "otherPendingDelete", "otherPendingGrant",
+  ]);
   return {
     sites: Array.isArray(stored.otherSites) ? stored.otherSites : [],
     pendingDelete: Array.isArray(stored.otherPendingDelete) ? stored.otherPendingDelete : [],
+    pendingGrant: Array.isArray(stored.otherPendingGrant) ? stored.otherPendingGrant : [],
   };
 }
 
-async function syncOtherSites() {
-  let { sites, pendingDelete } = await loadOtherSiteState();
+async function syncOtherSites(opts = {}) {
+  let { sites, pendingDelete, pendingGrant } = await loadOtherSiteState();
+  const injectNow = new Set();
+  if (opts.grant) {
+    const clean = normalizeOtherSite(opts.grant);
+    if (!otherSiteError(clean)) {
+      sites = sites.filter((s) => s.domain !== clean);
+      sites.push({ domain: clean, synced: false });
+      pendingGrant = pendingGrant.filter((d) => d !== clean);
+      pendingDelete = pendingDelete.filter((d) => d !== clean);
+      injectNow.add(clean);
+    }
+  }
+  if (opts.needsGrant) {
+    const clean = normalizeOtherSite(opts.needsGrant);
+    if (!otherSiteError(clean)) {
+      sites = sites.filter((s) => s.domain !== clean);
+      if (!pendingGrant.includes(clean)) pendingGrant.push(clean);
+      pendingDelete = pendingDelete.filter((d) => d !== clean);
+    }
+  }
   const api = await otherApiBase();
 
   if (api) {
@@ -218,57 +267,79 @@ async function syncOtherSites() {
     }
   }
 
+  const stillPending = [];
+  for (const domain of pendingGrant) {
+    if (pendingDelete.includes(domain) || sites.some((s) => s.domain === domain)) continue;
+    if (await otherSitesGranted(domain)) {
+      sites.push({ domain, synced: false });
+      injectNow.add(domain);
+    } else {
+      stillPending.push(domain);
+    }
+  }
+  pendingGrant = stillPending;
+
   const stillGranted = [];
   for (const entry of sites) {
     if (!(await otherSitesGranted(entry.domain))) {
-      // Dashboard row can stay; the options page shows Grant access until
-      // Chrome has the host permission. Don't delete it from here.
+      // Permission was denied, dismissed, or removed. Keep the row so the
+      // options page can offer Grant access again. The server list is separate.
+      if (!pendingGrant.includes(entry.domain) && !pendingDelete.includes(entry.domain)) {
+        pendingGrant.push(entry.domain);
+      }
+      try {
+        await chrome.scripting.unregisterContentScripts({ ids: [otherSiteScriptId(entry.domain)] });
+      } catch (err) {}
       continue;
     }
     try {
-      await ensureOtherScript(entry.domain);
+      await activateOtherSite(entry.domain, { inject: injectNow.has(entry.domain) });
     } catch (err) {
       console.warn("[watchtime] could not register", entry.domain, err && err.message);
     }
     stillGranted.push(entry);
   }
   sites = stillGranted;
-  await chrome.storage.local.set({ otherSites: sites, otherPendingDelete: pendingDelete });
+  await chrome.storage.local.set({
+    otherSites: sites,
+    otherPendingDelete: pendingDelete,
+    otherPendingGrant: pendingGrant,
+  });
 
-  let pending = [];
+  const pending = pendingGrant.filter(
+    (domain) => !pendingDelete.includes(domain) && !sites.some((s) => s.domain === domain)
+  );
   if (api) {
     const remote = await otherApi("GET", "/settings/other-sites");
     if (remote && Array.isArray(remote.sites)) {
       const tracked = new Set(sites.map((s) => s.domain));
-      pending = remote.sites
-        .map((s) => s.domain)
-        .filter((domain) => !tracked.has(domain) && !pendingDelete.includes(domain));
+      for (const domain of remote.sites.map((s) => s.domain)) {
+        if (!tracked.has(domain) && !pendingDelete.includes(domain) && !pending.includes(domain)) {
+          pending.push(domain);
+        }
+      }
     }
   }
   return { tracked: sites.map((s) => s.domain), pending };
 }
 
 async function rememberOtherSite(domain) {
-  const clean = normalizeOtherSite(domain);
-  if (otherSiteError(clean)) return syncOtherSites();
-  const { sites, pendingDelete } = await loadOtherSiteState();
-  const next = sites.filter((s) => s.domain !== clean);
-  next.push({ domain: clean, synced: false });
-  await chrome.storage.local.set({
-    otherSites: next,
-    otherPendingDelete: pendingDelete.filter((d) => d !== clean),
-  });
-  return syncOtherSites();
+  return syncOtherSites({ grant: domain });
+}
+
+async function noteOtherSiteNeedsGrant(domain) {
+  return syncOtherSites({ needsGrant: domain });
 }
 
 async function forgetOtherSite(domain) {
   const clean = normalizeOtherSite(domain);
   await dropOtherSite(clean);
-  const { sites, pendingDelete } = await loadOtherSiteState();
+  const { sites, pendingDelete, pendingGrant } = await loadOtherSiteState();
   const nextDelete = pendingDelete.includes(clean) ? pendingDelete : pendingDelete.concat(clean);
   await chrome.storage.local.set({
     otherSites: sites.filter((s) => s.domain !== clean),
     otherPendingDelete: nextDelete,
+    otherPendingGrant: pendingGrant.filter((d) => d !== clean),
   });
   return syncOtherSites();
 }
@@ -280,6 +351,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === "other-site-granted") {
     rememberOtherSite(msg.domain).then(sendResponse);
+    return true;
+  }
+  if (msg?.type === "other-site-needs-grant") {
+    noteOtherSiteNeedsGrant(msg.domain).then(sendResponse);
     return true;
   }
   if (msg?.type === "other-site-remove") {
