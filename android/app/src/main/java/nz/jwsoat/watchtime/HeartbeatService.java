@@ -102,7 +102,11 @@ public class HeartbeatService extends Service {
         IntentFilter f = new IntentFilter();
         f.addAction(Intent.ACTION_SCREEN_ON);
         f.addAction(Intent.ACTION_SCREEN_OFF);
-        registerReceiver(screenReceiver, f);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenReceiver, f);
+        }
     }
 
     @Override
@@ -241,9 +245,7 @@ public class HeartbeatService extends Service {
         if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, flags);
 
-        Notification.Builder b = Build.VERSION.SDK_INT >= 26
-                ? new Notification.Builder(this, CHANNEL_ID)
-                : new Notification.Builder(this);
+        Notification.Builder b = new Notification.Builder(this, CHANNEL_ID);
         b.setContentTitle("Watchtime Agent")
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_stat_heart)

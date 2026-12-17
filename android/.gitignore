@@ -4,10 +4,7 @@ build/
 *.iml
 .idea/
 
-# signing credentials
-android/keystore.properties
-android/watchtime-release.jks
-
-# signing credentials + build artifacts (patterns relative to android/)
+# signing credentials (relative to android/)
 keystore.properties
-watchtime-release.jks
+*.jks
+*.keystore

@@ -130,7 +130,9 @@ detects the foreground app via UsageStats and POSTs the same heartbeat the
 extension sends — no Tasker needed.
 
 1. Install `android/app/build/outputs/apk/release/app-release.apk` (or build it:
-   see [`android/README.md`](android/README.md)).
+   see [`android/README.md`](android/README.md)). Google Play publishing — the
+   release bundle, store listing, and privacy policy — is in
+   [`docs/play-store/listing.md`](docs/play-store/listing.md).
 2. Open **Watchtime Agent**, set the API key, tap **Test beat** — expect HTTP 200.
 3. Grant **Usage access** (Settings → Special app access) and exempt the app from
    battery optimisation.

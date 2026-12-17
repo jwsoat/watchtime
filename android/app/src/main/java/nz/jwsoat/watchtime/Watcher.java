@@ -7,7 +7,6 @@ import android.app.usage.UsageStatsManager;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
-import android.os.Build;
 import android.os.Process;
 
 import java.util.List;
@@ -34,14 +33,8 @@ public final class Watcher {
         try {
             AppOpsManager ops = (AppOpsManager) c.getSystemService(Context.APP_OPS_SERVICE);
             if (ops == null) return false;
-            int mode;
-            if (Build.VERSION.SDK_INT >= 29) {
-                mode = ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
-                        Process.myUid(), c.getPackageName());
-            } else {
-                mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
-                        Process.myUid(), c.getPackageName());
-            }
+            int mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(), c.getPackageName());
             return mode == AppOpsManager.MODE_ALLOWED;
         } catch (Throwable t) {
             return false;
@@ -65,10 +58,12 @@ public final class Watcher {
                     events.getNextEvent(e);
                     seen++;
                     int type = e.getEventType();
-                    // MOVE_TO_FOREGROUND == ACTIVITY_RESUMED (1); MOVE_TO_BACKGROUND == ACTIVITY_PAUSED (2)
-                    if (type == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                    // ACTIVITY_RESUMED is 1, ACTIVITY_PAUSED is 2. Those values match the
+                    // older MOVE_TO_FOREGROUND / MOVE_TO_BACKGROUND constants, which are
+                    // deprecated, and the ints are inlined so this is safe below API 29.
+                    if (type == UsageEvents.Event.ACTIVITY_RESUMED) {
                         current = e.getPackageName();
-                    } else if (type == UsageEvents.Event.MOVE_TO_BACKGROUND) {
+                    } else if (type == UsageEvents.Event.ACTIVITY_PAUSED) {
                         if (current != null && current.equals(e.getPackageName())) current = null;
                     }
                 }
