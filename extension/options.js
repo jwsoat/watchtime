@@ -75,7 +75,9 @@ function renderOtherSites(status) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = "Grant access";
-    btn.addEventListener("click", () => grantOtherSite(domain));
+    btn.addEventListener("click", () => {
+      startOtherSiteGrant(domain);
+    });
     row.append(name, tag, btn);
     root.append(row);
   }
@@ -90,29 +92,50 @@ async function refreshOtherSites() {
   }
 }
 
-// permissions.request has to run in this click handler. Awaiting anything
-// before it drops Chrome's user-gesture bit and the prompt is rejected.
-async function grantOtherSite(raw) {
+// chrome.permissions.request() only shows a prompt in the same turn as the
+// click or Enter key. Do not await anything before calling it.
+function startOtherSiteGrant(raw) {
   const domain = normalizeOtherSite(raw);
   const err = otherSiteError(domain);
   if (err) {
     setOtherStatus(err, true);
-    return;
+    return Promise.resolve(false);
   }
-  let granted = false;
+  let request;
   try {
-    granted = await chrome.permissions.request({ origins: otherSiteOrigins(domain) });
+    request = chrome.permissions.request({ origins: otherSiteOrigins(domain) });
   } catch (e) {
-    setOtherStatus("Chrome did not show the permission prompt. Use the Add button on this page.", true);
-    return;
+    return showNeedsGrant(domain);
   }
-  if (!granted) {
-    setOtherStatus("Permission was not granted.", true);
-    return;
+  return Promise.resolve(request).then(
+    (granted) => (granted ? showTracking(domain) : showNeedsGrant(domain)),
+    () => showNeedsGrant(domain)
+  );
+}
+
+async function showTracking(domain) {
+  try {
+    const status = await chrome.runtime.sendMessage({ type: "other-site-granted", domain });
+    renderOtherSites(status);
+  } catch (e) {
+    renderOtherSites({ tracked: [domain], pending: [] });
   }
-  const status = await chrome.runtime.sendMessage({ type: "other-site-granted", domain });
-  renderOtherSites(status);
-  setOtherStatus(`Tracking ${domain}.`);
+  setOtherStatus(`Tracking ${domain}. Open tabs on that site are included.`);
+  return true;
+}
+
+async function showNeedsGrant(domain) {
+  try {
+    const status = await chrome.runtime.sendMessage({ type: "other-site-needs-grant", domain });
+    renderOtherSites(status);
+  } catch (e) {
+    renderOtherSites({ tracked: [], pending: [domain] });
+  }
+  setOtherStatus(
+    `Access to ${domain} was not granted, so it isn't being tracked. Click Grant access to try again.`,
+    true
+  );
+  return false;
 }
 
 async function removeOtherSite(domain) {
@@ -121,15 +144,19 @@ async function removeOtherSite(domain) {
   setOtherStatus(`Removed ${domain}.`);
 }
 
-$("addOtherSite").addEventListener("click", async () => {
-  await grantOtherSite($("otherSiteInput").value);
-  if (!$("otherSiteStatus").classList.contains("error")) {
-    $("otherSiteInput").value = "";
-  }
-});
+function onAddOtherSite() {
+  const raw = $("otherSiteInput").value;
+  startOtherSiteGrant(raw).then((ok) => {
+    if (ok) $("otherSiteInput").value = "";
+  });
+}
+
+$("addOtherSite").addEventListener("click", onAddOtherSite);
 
 $("otherSiteInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("addOtherSite").click();
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  onAddOtherSite();
 });
 
 load();
