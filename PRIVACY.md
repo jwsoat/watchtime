@@ -1,12 +1,15 @@
-# Privacy Policy — Watchtime Logger
+# Privacy Policy — Watchtime
 
-**Last updated: December 8, 2026**
+**Publisher:** Jwsoat Limited
+**Last updated: December 17, 2026**
 
-## What this extension does
+This policy covers the Watchtime browser extension and the Watchtime Agent Android app (`nz.jwsoat.watchtime`). Jwsoat Limited publishes the Android app. The public copy of this policy is [https://jwsoat.com/watchtime-privacy/](https://jwsoat.com/watchtime-privacy/).
 
-Watchtime Logger tracks what you watch on **Twitch**, **YouTube**, **X (Twitter)**, **Facebook**, **Instagram**, and **TikTok**, plus any extra streaming site you choose to add, then sends that data to a backend API you configure yourself. It does not communicate with any servers operated by the extension author.
+## What the extension does
 
-Plex playback and Android app usage are recorded by separate pieces of this project (a server-side Plex poller and the Android app). They are not part of the extension. They send data only to the same self-hosted API you configure.
+Watchtime Logger tracks what you watch on **Twitch**, **YouTube**, **X (Twitter)**, **Facebook**, **Instagram**, and **TikTok**, plus any extra streaming site you choose to add, then sends that data to the API URL you enter in the extension. The extension has no other network endpoint. It does not send analytics.
+
+Plex playback is recorded by a server-side poller, not by the extension. Android app usage is recorded by Watchtime Agent, described below. Both send heartbeats only to an API you configure. The Android app's URL field starts at `https://stats.jwsoat.co.nz`.
 
 ## Data collected
 
@@ -43,7 +46,7 @@ Title and creator text come from the page and are treated as untrusted. The dash
 
 ## Where your data goes
 
-All data is sent exclusively to the **API URL you provide** in the extension's settings. This is your own self-hosted server. The extension author never receives, stores, or has access to your data.
+Extension heartbeats are sent only to the **API URL you provide** in the extension's settings. If that URL is a server you host, Jwsoat Limited does not receive the heartbeats. If you point the extension at `https://stats.jwsoat.co.nz`, that server receives them. Jwsoat Limited operates that server.
 
 ## Local storage
 
@@ -67,10 +70,74 @@ The extension stores the following in `chrome.storage.local` on your device:
 
 The extension does not request access to all sites up front. A site is readable only after you add it and accept Chrome's prompt for that domain.
 
+## Watchtime Agent (Android)
+
+Watchtime Agent is the Android app in this project, package `nz.jwsoat.watchtime`, published by Jwsoat Limited. While you turn on **Run in background** and a ticked app is in the foreground with media playing, it posts a heartbeat about every 10 seconds to the server URL on the setup screen. One last heartbeat is sent when that session ends. Nothing is posted for apps you did not tick.
+
+The URL field is filled in with `https://stats.jwsoat.co.nz` until you change it. That host is operated by Jwsoat Limited. Heartbeats go only to the URL you leave in the field, as `POST {URL}/media/heartbeats`, with the API key you typed sent as the `X-API-Key` header. The app does not contact any other host. It includes no advertising SDK, analytics SDK, or crash reporter, and it does not read the advertising ID.
+
+Each heartbeat can contain:
+
+| Field | What it is |
+|---|---|
+| Time | Unix timestamp |
+| Platform | Always `mobile-android` |
+| App or creator | The foreground app's display name. If you have granted notification access and that app is showing a media notification, the notification's text line (often the channel or artist) is sent instead |
+| Title | The media notification's title, or empty when notification access is off or there is no media notification |
+| Video id | Always empty. The app cannot read a video id |
+| State | `active` during the session, `passive` on the beat that closes it |
+| On screen | Whether that beat is for a session still on screen |
+| Client id | `android-` plus 10 random hex characters, created once on this install and shown in the app |
+| Watching as | The account name you type, or empty if you leave the field blank |
+
+The app name is the label from Android (for example "YouTube"), not the package name. Package names of apps you did not tick are not uploaded. The full list of launchable apps is read only to draw the picker and is not uploaded.
+
+Notification access is optional. The listener is told about notifications so it can recognise a media notification. It keeps the title and text line in memory for the latest media notification of a package, and only the foreground ticked app's title and text are placed in a heartbeat. Other notifications are not written to storage and are not uploaded. Until you grant notification access, heartbeats carry the app name and no title, and foreground time is counted without a media-notification check.
+
+If the server you send to has a YouTube Data API key configured, that server may send a creator name from a media notification to Google (`youtube/v3/search` and `youtube/v3/channels`) to store a matching channel handle. Names that are just an app label (YouTube, Netflix, TikTok, and the other labels the server treats as apps) are not looked up. The phone does not call Google. Whether `stats.jwsoat.co.nz` does this depends on that server's saved key.
+
+The app allows `http://` URLs so a server on your LAN works. The prefilled URL is `https://`. Traffic is encrypted only when the URL you set is `https://`.
+
+### Stored on the phone
+
+In the app's private preferences:
+
+- Server URL and API key
+- Client id
+- Whether background tracking is on
+- Package names you ticked
+- The "Watching as" name
+- The last status line, the last heartbeat time, and how many heartbeats were delivered
+- A queue of heartbeats that could not be delivered yet, capped at 2,000
+
+Clearing the app's storage, or uninstalling it, deletes that data on the device. The app has no account and no button that deletes rows already stored on the server. Email info@jwsoat.com with the client id shown in the app to ask Jwsoat Limited to delete heartbeats stored on a server it operates, including `https://stats.jwsoat.co.nz`. Jwsoat Limited cannot delete rows on a server you host yourself; delete those on that server.
+
+### Android permissions
+
+| Permission | Why |
+|---|---|
+| Internet, network state | Send heartbeats to the server URL |
+| Usage access | Read which app is in the foreground. The app explains this and asks you to continue before it opens the system page. Tracking does not start if you refuse |
+| Notifications | Show the ongoing "tracking" notification that keeps the watcher alive |
+| Foreground service (`specialUse`) | Keep the watcher running with that notification |
+| Run at startup | Start the watcher again after a reboot or an update, only if you had left it on |
+| Ignore battery optimisations | Ask Android not to freeze the watcher. The system shows its own confirmation |
+| Notification access | Optional, as described above. The app explains this before it opens the system page |
+
+The app does not request location, camera, microphone, contacts, SMS, phone, photos, accessibility, or a list of every installed package.
+
 ## Data sharing
 
-No data is shared with any third party. The extension has no analytics, telemetry, or external dependencies. Profile pictures on the dashboard may be loaded by your self-hosted server from unavatar.io when you open the dashboard; that request is made by the server, not by the extension.
+The extension and the Android app have no advertising or analytics SDK. They do not sell data.
+
+Heartbeats are stored on the server you configured. Jwsoat Limited receives them when that server is one it operates, including the prefilled Android URL `https://stats.jwsoat.co.nz`. A server you host yourself is not received by Jwsoat Limited.
+
+Two further requests can happen on a server, not in the extension or the Android app:
+
+- When you open the dashboard, the server may load a profile picture from unavatar.io.
+- When a YouTube Data API key is configured on the server, a creator name from an Android media notification may be sent to Google to resolve a channel handle, as described above.
 
 ## Contact
 
-For questions, contact info@jwsoat.com.
+Jwsoat Limited
+info@jwsoat.com

@@ -3,6 +3,12 @@
     <style name="AppTheme" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
         <item name="android:windowBackground">#FFF7F9FC</item>
         <item name="android:colorAccent">#FF2F6FED</item>
+        <!-- API 36 forces edge-to-edge. Transparent bars plus the activity's
+             window-inset padding keep the form out from under the system bars. -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
     <color name="ic_bg">#2F6FED</color>
 </resources>

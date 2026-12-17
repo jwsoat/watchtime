@@ -18,6 +18,9 @@ import android.text.InputType;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.app.AlertDialog;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CompoundButton;
@@ -69,7 +72,19 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setContentView(buildUi());
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsAppearance(
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        }
+        View content = buildUi();
+        setContentView(content);
+        if (Build.VERSION.SDK_INT >= 20) content.requestApplyInsets();
         loadSettings();
         applyProvisioningIntent(getIntent());
     }
@@ -145,11 +160,20 @@ public class MainActivity extends Activity {
     private View buildUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setFitsSystemWindows(true);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(18);
         root.setPadding(pad, pad, pad, pad);
+        if (Build.VERSION.SDK_INT >= 30) {
+            scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                root.setPadding(pad + bars.left, pad + bars.top, pad + bars.right, pad + bars.bottom);
+                return insets;
+            });
+        } else {
+            scroll.setFitsSystemWindows(true);
+        }
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -479,6 +503,15 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------ permissions
 
     private void openUsageAccess() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.disclosure_usage_title)
+                .setMessage(R.string.disclosure_usage_body)
+                .setPositiveButton(R.string.disclosure_continue, (d, w) -> openUsageAccessSettings())
+                .setNegativeButton(R.string.disclosure_not_now, null)
+                .show();
+    }
+
+    private void openUsageAccessSettings() {
         try {
             Intent i = new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS);
             i.setData(Uri.parse("package:" + getPackageName()));
@@ -515,6 +548,15 @@ public class MainActivity extends Activity {
     }
 
     private void openNotificationAccess() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.disclosure_notif_title)
+                .setMessage(R.string.disclosure_notif_body)
+                .setPositiveButton(R.string.disclosure_continue, (d, w) -> openNotificationAccessSettings())
+                .setNegativeButton(R.string.disclosure_not_now, null)
+                .show();
+    }
+
+    private void openNotificationAccessSettings() {
         try {
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
         } catch (Throwable t) {

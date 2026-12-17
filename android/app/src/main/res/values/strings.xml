@@ -2,4 +2,10 @@
 <resources>
     <string name="app_name">Watchtime Agent</string>
     <string name="notif_channel">Watchtime tracking</string>
+    <string name="disclosure_usage_title">Usage access</string>
+    <string name="disclosure_usage_body">Watchtime Agent reads which app is in the foreground so it can time the apps you tick. It sends that app\'s name, the time, and a random id for this install to the server URL on this screen. The list of your other apps stays on the phone. You can refuse. Tracking will not start without usage access.</string>
+    <string name="disclosure_notif_title">Notification access</string>
+    <string name="disclosure_notif_body">Notification access lets Watchtime Agent read the title and the creator line of a media notification (for example a YouTube video) for an app you are tracking. Those two strings are sent to the same server URL. Other notifications are not saved or uploaded. This is optional. Without it, heartbeats use the app name and no title.</string>
+    <string name="disclosure_continue">Continue</string>
+    <string name="disclosure_not_now">Not now</string>
 </resources>

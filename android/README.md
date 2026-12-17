@@ -13,8 +13,13 @@ per-platform dashboards rank **apps** — TikTok, Twitch, Netflix, YouTube…
 
 ## Install
 
-The built APK is `app/build/outputs/apk/release/app-release.apk`
-(`nz.jwsoat.watchtime`, min SDK 26 / Android 8, target SDK 35 / Android 15).
+The sideload APK is `app/build/outputs/apk/release/app-release.apk`.
+Google Play takes the Android App Bundle
+`app/build/outputs/bundle/release/app-release.aab`.
+Package `nz.jwsoat.watchtime`, min SDK 26 / Android 8, target SDK 36 / Android 16
+(the level Play requires for new apps). Publishing steps, store text, and
+graphics are in [`../docs/play-store/listing.md`](../docs/play-store/listing.md).
+The publisher name on Play is Jwsoat Limited.
 
 ```bash
 adb install -r app/build/outputs/apk/release/app-release.apk
@@ -80,37 +85,80 @@ GET_USAGE_STATS allow` (or a tap), plus the system battery dialog on most OEMs.
 
 | Permission | Why |
 |---|---|
-| `PACKAGE_USAGE_STATS` (special access) | foreground-app detection — the only API that reports which app is on screen |
+| `PACKAGE_USAGE_STATS` (special access) | foreground-app detection — the only API that reports which app is on screen. The button explains this before it opens Settings |
 | `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_SPECIAL_USE` | keeps the 5s watcher alive with a persistent notification (Android 14+ requires a type; `specialUse` has no 6-hour `dataSync` cap) |
 | `POST_NOTIFICATIONS` | the ongoing "Tracking X" notification |
 | `RECEIVE_BOOT_COMPLETED` | restart after reboot / app update |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | survive Doze on the OEM's battery manager |
 | `INTERNET` / `ACCESS_NETWORK_STATE` | POSTing heartbeats |
-| `QUERY_ALL_PACKAGES` | the app picker must list other installed apps on API 30+ |
+| Notification listener (`MediaListener`) | optional. Reads the title and creator line of a media notification for the app on screen. Other notifications are not stored or uploaded. The button explains this before it opens Settings |
+| `<queries>` for `MAIN` / `LAUNCHER` | the app picker lists launchable apps on API 30+ without `QUERY_ALL_PACKAGES` |
 
 `usesCleartextTraffic` is enabled so a LAN dev server (`http://192.168.x.x:8766`)
 works during testing; production should use the HTTPS Caddy domain.
 
 ## Build
 
+Needs JDK 17+ and an Android SDK with platform 36. Android Gradle Plugin 8.13
+also installs build-tools 35, which is what `bundleRelease` uses.
+`local.properties` (`sdk.dir=...`) is gitignored. The Gradle wrapper is
+`./gradlew` (Gradle 8.14.3).
+
+### Upload key (once)
+
+Play App Signing holds the app signing key. You keep an upload key and sign
+every AAB with it. Generate it on your machine:
+
 ```bash
-# needs JDK 17+ and an Android SDK with platform 35 + build-tools 35
 cd android
-JAVA_HOME=... ANDROID_HOME=~/Library/Android/sdk ./gradlew assembleRelease
+./scripts/generate-upload-keystore.sh
 ```
 
-There is no gradle wrapper committed; either add one (`gradle wrapper`) or run the
-cached distribution directly:
+That writes `watchtime-upload.jks` and `keystore.properties`
+(`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). Both are
+gitignored. Keep offline copies. A later update signed with a different
+upload key is rejected.
+
+Environment variables override the properties file. Use them in CI and when
+you do not want a properties file:
+
+| Variable | Properties key | Meaning |
+|---|---|---|
+| `WATCHTIME_STORE_FILE` | `storeFile` | Path to the `.jks` / `.keystore`, absolute or relative to `android/` |
+| `WATCHTIME_STORE_PASSWORD` | `storePassword` | Keystore password |
+| `WATCHTIME_KEY_ALIAS` | `keyAlias` | Key alias (`watchtime` if you used the script) |
+| `WATCHTIME_KEY_PASSWORD` | `keyPassword` | Key password |
+
+`bundleRelease` and `assembleRelease` fail if none of those are set.
+
+### Release bundle
 
 ```bash
-~/.gradle/wrapper/dists/gradle-8.14.3-all/*/gradle-8.14.3/bin/gradle assembleRelease
+cd android
+./gradlew bundleRelease
 ```
 
-Release signing reads `keystore.properties` (`storeFile`, `storePassword`,
-`keyAlias`, `keyPassword`), which is gitignored, as is `local.properties`
-(`sdk.dir=...`). The APK is signed with the local key in
-`watchtime-release.jks` — keep that file to ship updates, or the install will be
-rejected as a different signer.
+Play upload: `app/build/outputs/bundle/release/app-release.aab`.
+
+Sideload APK (same signing config, R8 on):
+
+```bash
+./gradlew assembleRelease
+# app/build/outputs/apk/release/app-release.apk
+```
+
+GitHub Actions workflow [`.github/workflows/android-bundle.yml`](../.github/workflows/android-bundle.yml)
+builds this AAB. A push or pull request that touches `android/` signs with a
+throwaway keystore when the secrets below are absent, so the workflow only
+proves the project builds. Run it with **workflow_dispatch** after storing
+secrets to produce the AAB that can go to Play:
+
+- `WATCHTIME_KEYSTORE_BASE64` — `base64 -w0 android/watchtime-upload.jks`
+- `WATCHTIME_STORE_PASSWORD`
+- `WATCHTIME_KEY_ALIAS`
+- `WATCHTIME_KEY_PASSWORD`
+
+The script prints the password and alias. It does not print the keystore.
 
 ## Limits (same as the Tasker build)
 

@@ -4,41 +4,62 @@ plugins {
     id 'com.android.application'
 }
 
-// Release signing is driven by keystore.properties (not committed).
+// Release signing. Environment variables win over android/keystore.properties.
+// Neither the keystore nor keystore.properties is committed.
 def keystoreProps = new Properties()
 def keystorePropsFile = rootProject.file("keystore.properties")
 if (keystorePropsFile.exists()) {
     keystorePropsFile.withInputStream { keystoreProps.load(it) }
 }
 
+def signingValue = { String envName, String propName ->
+    def fromEnv = System.getenv(envName)
+    if (fromEnv != null && !fromEnv.trim().isEmpty()) {
+        return fromEnv.trim()
+    }
+    def fromFile = keystoreProps.getProperty(propName)
+    if (fromFile != null && !fromFile.trim().isEmpty()) {
+        return fromFile.trim()
+    }
+    return null
+}
+
+def releaseStoreFile = signingValue("WATCHTIME_STORE_FILE", "storeFile")
+def releaseStorePassword = signingValue("WATCHTIME_STORE_PASSWORD", "storePassword")
+def releaseKeyAlias = signingValue("WATCHTIME_KEY_ALIAS", "keyAlias")
+def releaseKeyPassword = signingValue("WATCHTIME_KEY_PASSWORD", "keyPassword")
+def hasReleaseSigning = releaseStoreFile && releaseStorePassword && releaseKeyAlias && releaseKeyPassword
+
 android {
     namespace 'nz.jwsoat.watchtime'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId "nz.jwsoat.watchtime"
         minSdk 26
-        targetSdk 35
+        // Play requires API 36 for new apps and updates as of 31 August 2026.
+        targetSdk 36
         versionCode 1
         versionName "1.0"
     }
 
     signingConfigs {
         release {
-            if (keystorePropsFile.exists()) {
-                storeFile rootProject.file(keystoreProps['storeFile'])
-                storePassword keystoreProps['storePassword']
-                keyAlias keystoreProps['keyAlias']
-                keyPassword keystoreProps['keyPassword']
+            if (hasReleaseSigning) {
+                storeFile rootProject.file(releaseStoreFile)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
             }
         }
     }
 
     buildTypes {
         release {
-            minifyEnabled false
-            shrinkResources false
-            if (keystorePropsFile.exists()) {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
                 signingConfig signingConfigs.release
             }
         }
@@ -51,5 +72,20 @@ android {
 
     lint {
         abortOnError false
+    }
+}
+
+gradle.taskGraph.whenReady { graph ->
+    def wantsRelease = graph.allTasks.any { task ->
+        def n = task.name
+        n == "bundleRelease" || n == "assembleRelease" || n == "packageRelease" || n == "signReleaseBundle"
+    }
+    if (wantsRelease && !hasReleaseSigning) {
+        throw new GradleException(
+                "Release signing is not configured. Set WATCHTIME_STORE_FILE, " +
+                "WATCHTIME_STORE_PASSWORD, WATCHTIME_KEY_ALIAS and WATCHTIME_KEY_PASSWORD, " +
+                "or create android/keystore.properties with storeFile, storePassword, keyAlias " +
+                "and keyPassword. scripts/generate-upload-keystore.sh writes that file locally. " +
+                "Do not commit the keystore or the properties file.")
     }
 }
