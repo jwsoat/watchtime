@@ -71,11 +71,12 @@ def test_users_ordered_by_last_activity_desc(client, auth_headers, db):
 
 def test_categories_returns_top_5_by_seconds(client, auth_headers, db):
     now = int(time.time())
-    # 3 heartbeats Just Chatting, 1 League, 1 Valorant
-    for _ in range(3):
-        insert_heartbeat(db, ts=now - 10, channel="x", category="Just Chatting")
-    insert_heartbeat(db, ts=now - 20, channel="y", category="League of Legends")
-    insert_heartbeat(db, ts=now - 30, channel="z", category="Valorant")
+    # Three separate intervals of Just Chatting, then one each of the others.
+    # Packets in the same 10s bucket count once, so these have to be spaced.
+    for i in range(3):
+        insert_heartbeat(db, ts=now - 10 - i * 10, channel="x", category="Just Chatting")
+    insert_heartbeat(db, ts=now - 50, channel="y", category="League of Legends")
+    insert_heartbeat(db, ts=now - 60, channel="z", category="Valorant")
     db.commit()
     res = client.get("/stats/categories?window=today", headers=auth_headers)
     cats = res.json()["categories"]
