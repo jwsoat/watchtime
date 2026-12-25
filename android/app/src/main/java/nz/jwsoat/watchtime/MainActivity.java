@@ -50,6 +50,8 @@ public class MainActivity extends Activity {
 
     private EditText urlField;
     private EditText keyField;
+    private EditText cfAccessIdField;
+    private EditText cfAccessSecretField;
     private EditText mediaUserField;
     private Switch enableSwitch;
     private TextView statusView;
@@ -99,6 +101,7 @@ public class MainActivity extends Activity {
      * Lets a device be provisioned from adb without touching the UI:
      * {@code adb shell am start -n nz.jwsoat.watchtime/.MainActivity \
      *   -e base_url http://10.0.2.2:8767 -e api_key XXX \
+     *   -e cf_access_client_id ID -e cf_access_client_secret SECRET \
      *   -e track com.tiktok,com.netflix.mediaclient -e autostart true}
      */
     private void applyProvisioningIntent(Intent intent) {
@@ -117,6 +120,18 @@ public class MainActivity extends Activity {
             keyField.setText(Config.apiKey(this));
             changed = true;
         }
+        String cfId = intent.getStringExtra("cf_access_client_id");
+        if (cfId != null) {
+            Config.setCfAccessClientId(this, cfId);
+            cfAccessIdField.setText(Config.cfAccessClientId(this));
+            changed = true;
+        }
+        String cfSecret = intent.getStringExtra("cf_access_client_secret");
+        if (cfSecret != null) {
+            Config.setCfAccessClientSecret(this, cfSecret);
+            cfAccessSecretField.setText(Config.cfAccessClientSecret(this));
+            changed = true;
+        }
         String track = intent.getStringExtra("track");
         if (track != null) {
             Set<String> set = new HashSet<>();
@@ -130,6 +145,8 @@ public class MainActivity extends Activity {
         }
         intent.removeExtra("base_url");
         intent.removeExtra("api_key");
+        intent.removeExtra("cf_access_client_id");
+        intent.removeExtra("cf_access_client_secret");
         intent.removeExtra("track");
 
         boolean autostart = "true".equalsIgnoreCase(intent.getStringExtra("autostart"));
@@ -203,6 +220,20 @@ public class MainActivity extends Activity {
         keyField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         keyField.setHint("X-API-Key value");
         root.addView(keyField);
+
+        root.addView(label("Cloudflare Access Client ID"));
+        cfAccessIdField = new EditText(this);
+        cfAccessIdField.setSingleLine(true);
+        cfAccessIdField.setInputType(InputType.TYPE_CLASS_TEXT);
+        cfAccessIdField.setHint("optional service token client id");
+        root.addView(cfAccessIdField);
+
+        root.addView(label("Cloudflare Access Client Secret"));
+        cfAccessSecretField = new EditText(this);
+        cfAccessSecretField.setSingleLine(true);
+        cfAccessSecretField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        cfAccessSecretField.setHint("optional service token secret");
+        root.addView(cfAccessSecretField);
 
         root.addView(label("Watching as (account name)"));
         mediaUserField = new EditText(this);
@@ -325,6 +356,8 @@ public class MainActivity extends Activity {
     private void loadSettings() {
         urlField.setText(Config.baseUrl(this));
         keyField.setText(Config.apiKey(this));
+        cfAccessIdField.setText(Config.cfAccessClientId(this));
+        cfAccessSecretField.setText(Config.cfAccessClientSecret(this));
         mediaUserField.setText(Config.mediaUser(this));
         clientView.setText("client_id: " + Config.clientId(this));
         enableSwitch.setChecked(Config.enabled(this) && HeartbeatService.running);
@@ -335,6 +368,8 @@ public class MainActivity extends Activity {
     private void saveSettings(boolean explicit) {
         Config.setBaseUrl(this, urlField.getText().toString());
         Config.setApiKey(this, keyField.getText().toString());
+        Config.setCfAccessClientId(this, cfAccessIdField.getText().toString());
+        Config.setCfAccessClientSecret(this, cfAccessSecretField.getText().toString());
         Config.setMediaUser(this, mediaUserField.getText().toString());
         if (explicit) {
             setTitle("Watchtime Agent");
@@ -400,8 +435,8 @@ public class MainActivity extends Activity {
             enableSwitch.setChecked(false);
             return;
         }
-        if (Config.apiKey(this).isEmpty()) {
-            Toast.makeText(this, "Enter your API key first", Toast.LENGTH_LONG).show();
+        if (!Config.canReachApi(this)) {
+            Toast.makeText(this, "Enter your API key or Cloudflare Access service token first", Toast.LENGTH_LONG).show();
             enableSwitch.setChecked(false);
             return;
         }

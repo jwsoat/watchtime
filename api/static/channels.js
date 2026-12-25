@@ -29,7 +29,7 @@ const $ = (id) => document.getElementById(id);
 
 // ---------- API helper ----------
 async function api(path) {
-  const res = await fetch(path, { headers: { "X-API-Key": state.apiKey } });
+  const res = await fetch(path, { headers: watchtimeApiHeaders(state.apiKey) });
   if (res.status === 401 || res.status === 403) {
     localStorage.removeItem(STORAGE_KEY);
     state.apiKey = null;
@@ -277,9 +277,4 @@ async function boot() {
   await refresh();
 }
 
-if (state.apiKey) {
-  hideGate();
-  boot();
-} else {
-  showGate();
-}
+watchtimeStartDashboard(state, hideGate, showGate, boot);

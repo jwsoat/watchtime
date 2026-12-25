@@ -10,7 +10,7 @@ function escapeHtml(str) {
 async function apiReq(method, path, body) {
   const opts = {
     method,
-    headers: { "X-API-Key": state.apiKey, "Content-Type": "application/json" },
+    headers: watchtimeApiHeaders(state.apiKey, { "Content-Type": "application/json" }),
   };
   if (body) opts.body = JSON.stringify(body);
   const res = await fetch(path, opts);
@@ -323,7 +323,7 @@ $("add-avatar-form").addEventListener("submit", async (e) => {
   try {
     const res = await fetch(`/avatars/${platform}/${encodeURIComponent(channel)}`, {
       method: "POST",
-      headers: { "X-API-Key": state.apiKey },
+      headers: watchtimeApiHeaders(state.apiKey),
       body: formData,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -354,7 +354,7 @@ $("export-json-btn").addEventListener("click", async () => {
 $("backup-db-btn").addEventListener("click", async () => {
   try {
     const res = await fetch("/settings/backup", {
-      headers: { "X-API-Key": state.apiKey },
+      headers: watchtimeApiHeaders(state.apiKey),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
@@ -386,7 +386,7 @@ $("import-form").addEventListener("submit", async (e) => {
   try {
     const res = await fetch(`/settings/import?mode=${mode}`, {
       method: "POST",
-      headers: { "X-API-Key": state.apiKey },
+      headers: watchtimeApiHeaders(state.apiKey),
       body: formData,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -426,7 +426,8 @@ async function loadGdriveStatus() {
 }
 
 $("gdrive-connect-btn").addEventListener("click", () => {
-  window.open(`/settings/gdrive/connect?x-api-key=${encodeURIComponent(state.apiKey)}`, "_blank");
+  const qs = state.apiKey ? `?x-api-key=${encodeURIComponent(state.apiKey)}` : "";
+  window.open(`/settings/gdrive/connect${qs}`, "_blank");
 });
 
 $("gdrive-backup-btn").addEventListener("click", async () => {
@@ -662,9 +663,4 @@ async function boot() {
   ]);
 }
 
-if (state.apiKey) {
-  hideGate();
-  boot();
-} else {
-  showGate();
-}
+watchtimeStartDashboard(state, hideGate, showGate, boot);

@@ -53,6 +53,7 @@ Extension heartbeats are sent only to the **API URL you provide** in the extensi
 The extension stores the following in `chrome.storage.local` on your device:
 
 - Your configured API URL and API key
+- Optional Cloudflare Access Service Token Client ID and Client Secret, used only as request headers to the API URL you configured
 - A locally generated device client ID
 - A temporary queue of unsent heartbeats (capped at 5,000 entries)
 - Optional saved usernames used only as a fallback when the page does not show one
@@ -74,7 +75,7 @@ The extension does not request access to all sites up front. A site is readable 
 
 Watchtime Agent is the Android app in this project, package `nz.jwsoat.watchtime`, published by Jwsoat Limited. While you turn on **Run in background** and a ticked app is in the foreground with media playing, it posts a heartbeat about every 10 seconds to the server URL on the setup screen. One last heartbeat is sent when that session ends. Nothing is posted for apps you did not tick.
 
-The URL field is filled in with `https://stats.jwsoat.co.nz` until you change it. That host is operated by Jwsoat Limited. Heartbeats go only to the URL you leave in the field, as `POST {URL}/media/heartbeats`, with the API key you typed sent as the `X-API-Key` header. The app does not contact any other host. It includes no advertising SDK, analytics SDK, or crash reporter, and it does not read the advertising ID.
+The URL field is filled in with `https://stats.jwsoat.co.nz` until you change it. That host is operated by Jwsoat Limited. Heartbeats go only to the URL you leave in the field, as `POST {URL}/media/heartbeats`, with the API key you typed sent as the `X-API-Key` header. If you also enter a Cloudflare Access Service Token, the app sends `CF-Access-Client-Id` and `CF-Access-Client-Secret` on that same request. The app does not contact any other host. It includes no advertising SDK, analytics SDK, or crash reporter, and it does not read the advertising ID.
 
 Each heartbeat can contain:
 
@@ -103,6 +104,7 @@ The app allows `http://` URLs so a server on your LAN works. The prefilled URL i
 In the app's private preferences:
 
 - Server URL and API key
+- Optional Cloudflare Access Service Token Client ID and Client Secret
 - Client id
 - Whether background tracking is on
 - Package names you ticked

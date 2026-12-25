@@ -8,6 +8,11 @@ services:
       - DB_PATH=/data/watchtime.db
       - HEARTBEAT_INTERVAL_SECONDS=10
       - TZ=Pacific/Auckland
+      # Optional Cloudflare Access JWT verification. Both must be set.
+      # CF_ACCESS_AUD comes from the Access application; recreating the app
+      # issues a new tag.
+      # - CF_ACCESS_TEAM_DOMAIN=https://jwsoat.cloudflareaccess.com
+      # - CF_ACCESS_AUD=your_access_application_audience_tag
     volumes:
       - ./api/data:/data
     ports:

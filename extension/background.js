@@ -13,10 +13,28 @@ chrome.alarms.get(FLUSH_ALARM, (alarm) => {
 });
 
 async function getSettings() {
-  const { apiUrl, apiKey, clientId } = await chrome.storage.local.get(
-    ["apiUrl", "apiKey", "clientId"]
+  const {
+    apiUrl, apiKey, clientId, cfAccessClientId, cfAccessClientSecret,
+  } = await chrome.storage.local.get(
+    ["apiUrl", "apiKey", "clientId", "cfAccessClientId", "cfAccessClientSecret"]
   );
-  return { apiUrl, apiKey, clientId };
+  return { apiUrl, apiKey, clientId, cfAccessClientId, cfAccessClientSecret };
+}
+
+function watchtimeConfigured(settings) {
+  if (!settings.apiUrl) return false;
+  if (settings.apiKey) return true;
+  return Boolean(settings.cfAccessClientId && settings.cfAccessClientSecret);
+}
+
+function watchtimeHeaders(settings, extra) {
+  const headers = Object.assign({}, extra || {});
+  if (settings.apiKey) headers["X-API-Key"] = settings.apiKey;
+  if (settings.cfAccessClientId && settings.cfAccessClientSecret) {
+    headers["CF-Access-Client-Id"] = settings.cfAccessClientId;
+    headers["CF-Access-Client-Secret"] = settings.cfAccessClientSecret;
+  }
+  return headers;
 }
 
 async function ensureClientId() {
@@ -39,8 +57,8 @@ async function enqueue(hb) {
 }
 
 async function flushQueue(queueKey, endpoint) {
-  const { apiUrl, apiKey } = await getSettings();
-  if (!apiUrl || !apiKey) return;
+  const settings = await getSettings();
+  if (!watchtimeConfigured(settings)) return;
 
   const { [queueKey]: queue = [] } = await chrome.storage.local.get(queueKey);
   if (queue.length === 0) return;
@@ -48,12 +66,9 @@ async function flushQueue(queueKey, endpoint) {
   const batch = queue.slice(0, 500);
 
   try {
-    const res = await fetch(`${apiUrl.replace(/\/$/, "")}${endpoint}`, {
+    const res = await fetch(`${settings.apiUrl.replace(/\/$/, "")}${endpoint}`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-API-Key": apiKey,
-      },
+      headers: watchtimeHeaders(settings, { "Content-Type": "application/json" }),
       body: JSON.stringify({ heartbeats: batch }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -98,9 +113,9 @@ async function enqueueMedia(hb) {
 const MEDIA_PLATFORMS = new Set(["x", "facebook", "instagram", "tiktok", "other"]);
 
 function otherApiBase() {
-  return getSettings().then(({ apiUrl, apiKey }) => {
-    if (!apiUrl || !apiKey) return null;
-    return { url: apiUrl.replace(/\/$/, ""), key: apiKey };
+  return getSettings().then((settings) => {
+    if (!watchtimeConfigured(settings)) return null;
+    return { url: settings.apiUrl.replace(/\/$/, ""), settings };
   });
 }
 
@@ -110,10 +125,7 @@ async function otherApi(method, path, body) {
   try {
     const res = await fetch(`${api.url}${path}`, {
       method,
-      headers: {
-        "Content-Type": "application/json",
-        "X-API-Key": api.key,
-      },
+      headers: watchtimeHeaders(api.settings, { "Content-Type": "application/json" }),
       body: body ? JSON.stringify(body) : undefined,
     });
     if (method === "DELETE" && res.status === 404) return { ok: true };

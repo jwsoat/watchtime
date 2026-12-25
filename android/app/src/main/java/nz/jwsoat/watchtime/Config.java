@@ -15,6 +15,8 @@ public final class Config {
     private static final String PREFS = "watchtime";
     private static final String K_BASE_URL = "base_url";
     private static final String K_API_KEY = "api_key";
+    private static final String K_CF_ACCESS_CLIENT_ID = "cf_access_client_id";
+    private static final String K_CF_ACCESS_CLIENT_SECRET = "cf_access_client_secret";
     private static final String K_CLIENT_ID = "client_id";
     private static final String K_ENABLED = "enabled";
     private static final String K_TRACKED = "tracked";
@@ -49,6 +51,32 @@ public final class Config {
 
     public static void setApiKey(Context c, String key) {
         prefs(c).edit().putString(K_API_KEY, key == null ? "" : key.trim()).apply();
+    }
+
+    public static String cfAccessClientId(Context c) {
+        String v = prefs(c).getString(K_CF_ACCESS_CLIENT_ID, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public static void setCfAccessClientId(Context c, String id) {
+        prefs(c).edit().putString(K_CF_ACCESS_CLIENT_ID, id == null ? "" : id.trim()).apply();
+    }
+
+    public static String cfAccessClientSecret(Context c) {
+        String v = prefs(c).getString(K_CF_ACCESS_CLIENT_SECRET, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public static void setCfAccessClientSecret(Context c, String secret) {
+        prefs(c).edit().putString(K_CF_ACCESS_CLIENT_SECRET, secret == null ? "" : secret.trim()).apply();
+    }
+
+    public static boolean hasCfAccessServiceToken(Context c) {
+        return !cfAccessClientId(c).isEmpty() && !cfAccessClientSecret(c).isEmpty();
+    }
+
+    public static boolean canReachApi(Context c) {
+        return !baseUrl(c).isEmpty() && (!apiKey(c).isEmpty() || hasCfAccessServiceToken(c));
     }
 
     /** Stable per-install id, minted once: android-<10 hex>. */

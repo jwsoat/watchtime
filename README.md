@@ -84,6 +84,8 @@ stats.jwsoat.co.nz {
 2. Click "Load unpacked", select the `extension/` directory
 3. Click Details > Extension options
 4. Set API URL and API key, click Save
+5. If the API is behind Cloudflare Access, also paste the Service Token
+   **Client ID** and **Client Secret**. Leave those fields empty otherwise.
 
 Open twitch.tv or youtube.com, watch something, verify:
 ```bash
@@ -134,6 +136,8 @@ extension sends — no Tasker needed.
    release bundle, store listing, and privacy policy — is in
    [`docs/play-store/listing.md`](docs/play-store/listing.md).
 2. Open **Watchtime Agent**, set the API key, tap **Test beat** — expect HTTP 200.
+   If the API is behind Cloudflare Access, also fill in the Service Token
+   Client ID and Client Secret.
 3. Grant **Usage access** (Settings → Special app access) and exempt the app from
    battery optimisation.
 4. Tick the apps to track, flip **Run in background** on, then verify:
@@ -170,7 +174,9 @@ use the same service in the desktop browser, both count — same as Plex.
 
 ## API endpoints
 
-All `/stats/*`, `/heartbeat*`, and `/settings/*` require `X-API-Key` header.
+All `/stats/*`, `/heartbeat*`, and `/settings/*` require `X-API-Key`, or a
+valid Cloudflare Access JWT when `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD`
+are set. `GET /auth/status` reports which method authenticated the request.
 
 ### Ingestion
 
@@ -319,6 +325,8 @@ docker exec twitch-watch-api sh -c \
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `API_KEY` | Yes | — | Auth key for all protected endpoints |
+| `CF_ACCESS_TEAM_DOMAIN` | No | — | Cloudflare Access team domain, e.g. `https://jwsoat.cloudflareaccess.com` or `jwsoat.cloudflareaccess.com`. Set together with `CF_ACCESS_AUD` to verify Access JWTs |
+| `CF_ACCESS_AUD` | No | — | Access application Audience (AUD) tag. Read from the environment on every request. Recreating the Access app issues a new tag |
 | `DB_PATH` | No | `/data/watchtime.db` | SQLite database path |
 | `HEARTBEAT_INTERVAL_SECONDS` | No | `10` | Heartbeat-to-seconds multiplier. Matches the extension and Android clients, which send a beat every 10 seconds |
 | `HEARTBEAT_RAW_RETENTION_DAYS` | No | `0` | Days of raw heartbeats to keep. `0` disables pruning. Older rows are rolled into daily summaries first, so channel, daily, and all-time totals stay accurate. Video and playlist rankings only cover the raw rows still kept |
@@ -328,6 +336,32 @@ docker exec twitch-watch-api sh -c \
 | `PLEX_TOKEN` | No | — | Plex auth token ([how to find it](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/)) |
 | `PLEX_CHANNEL_FROM_STUDIO` | No | `false` | Use the Plex item's `studio` field as the channel/author (falls back to show title when empty) |
 | `TZ` | No | `UTC` | Timezone for "today" calculations |
+
+### Cloudflare Access
+
+Set `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` to put the dashboard and API
+behind Cloudflare Access without a second login:
+
+1. Create a self-hosted Access application for `stats.jwsoat.co.nz`.
+2. Add an Allow policy for the people who should open the dashboard
+   (interactive login).
+3. Create a Service Token and add a Service Auth policy so the Chrome
+   extension and Android app can send `CF-Access-Client-Id` and
+   `CF-Access-Client-Secret`.
+4. Copy the Application Audience (AUD) tag into `CF_ACCESS_AUD`. The AUD
+   changes if the Access application is deleted and recreated.
+5. Restart the API. After a browser login, Cloudflare forwards
+   `Cf-Access-Jwt-Assertion` (and the `CF_Authorization` cookie). The
+   dashboard calls `/auth/status` and skips the API-key modal.
+
+`X-API-Key` still works for Home Assistant, curl, and LAN access that does
+not go through Access. Leave both Cloudflare variables unset to keep the
+previous API-key-only behaviour.
+
+The origin verifies the JWT signature against
+`https://<team-domain>/cdn-cgi/access/certs`, plus `iss`, `aud`, and `exp`.
+Service Token JWTs carry `common_name` instead of `email`; verification does
+not require an email claim.
 
 ### Plex tracking
 

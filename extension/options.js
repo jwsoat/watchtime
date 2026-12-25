@@ -7,11 +7,14 @@ const USER_FIELDS = [
 
 async function load() {
   const stored = await chrome.storage.local.get([
-    "apiUrl", "apiKey", "clientId", "hb_queue", "yt_queue", "media_queue",
+    "apiUrl", "apiKey", "cfAccessClientId", "cfAccessClientSecret",
+    "clientId", "hb_queue", "yt_queue", "media_queue",
     ...USER_FIELDS,
   ]);
   $("apiUrl").value = stored.apiUrl || "";
   $("apiKey").value = stored.apiKey || "";
+  $("cfAccessClientId").value = stored.cfAccessClientId || "";
+  $("cfAccessClientSecret").value = stored.cfAccessClientSecret || "";
   for (const f of USER_FIELDS) $(f).value = stored[f] || "";
   $("clientId").textContent = stored.clientId || "(not yet assigned)";
   $("queueLen").textContent = stored.hb_queue ? stored.hb_queue.length : 0;
@@ -28,6 +31,8 @@ $("save").addEventListener("click", async () => {
   const updates = {
     apiUrl: $("apiUrl").value.trim().replace(/\/$/, ""),
     apiKey: $("apiKey").value.trim(),
+    cfAccessClientId: $("cfAccessClientId").value.trim(),
+    cfAccessClientSecret: $("cfAccessClientSecret").value.trim(),
   };
   for (const f of USER_FIELDS) updates[f] = $(f).value.trim().toLowerCase();
   await chrome.storage.local.set(updates);
