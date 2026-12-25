@@ -91,7 +91,9 @@ public final class Uplink {
         String base = Config.baseUrl(c);
         String key = Config.apiKey(c);
         if (base.isEmpty()) return new Result(false, 0, "no server URL configured");
-        if (key.isEmpty()) return new Result(false, 0, "no API key configured");
+        if (key.isEmpty() && !Config.hasCfAccessServiceToken(c)) {
+            return new Result(false, 0, "no API key configured");
+        }
 
         HttpURLConnection conn = null;
         try {
@@ -102,7 +104,11 @@ public final class Uplink {
             conn.setReadTimeout(TIMEOUT_MS);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("X-API-Key", key);
+            if (!key.isEmpty()) conn.setRequestProperty("X-API-Key", key);
+            if (Config.hasCfAccessServiceToken(c)) {
+                conn.setRequestProperty("CF-Access-Client-Id", Config.cfAccessClientId(c));
+                conn.setRequestProperty("CF-Access-Client-Secret", Config.cfAccessClientSecret(c));
+            }
             conn.setRequestProperty("User-Agent", "watchtime-android/1.0");
             conn.setRequestProperty("Connection", "close");
 

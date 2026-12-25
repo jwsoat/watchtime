@@ -31,8 +31,10 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 Open **Watchtime Agent** and work top to bottom:
 
 1. **Server URL** — `https://stats.jwsoat.co.nz` (already the default) and the
-   **API key** used by the rest of watchtime. Tap **Test beat**: it must report
-   `HTTP 200`. A test beat appears as `test app` until you tick real apps.
+   **API key** used by the rest of watchtime. If that host is behind Cloudflare
+   Access, also paste the Service Token **Client ID** and **Client Secret**.
+   Tap **Test beat**: it must report `HTTP 200`. A test beat appears as
+   `test app` until you tick real apps.
 2. **Usage access** — *Settings → Special app access → Usage access → Watchtime
    Agent → Allow*. This is the foreground-app signal; without it the service
    cannot tell which app is on screen (it shows "Usage access missing" in the
@@ -58,6 +60,8 @@ taps:
 adb shell am start -n nz.jwsoat.watchtime/.MainActivity \
   -e base_url https://stats.jwsoat.co.nz \
   -e api_key <key> \
+  -e cf_access_client_id <id> \
+  -e cf_access_client_secret <secret> \
   -e track com.zhiliaoapp.musically,com.netflix.mediaclient,com.google.android.youtube \
   -e autostart true
 ```
@@ -178,7 +182,7 @@ The script prints the password and alias. It does not print the keystore.
 | Symptom | Cause |
 |---|---|
 | Notification says "Usage access missing" | special access reset after an OS update — re-grant it |
-| Beats sent = 0, status shows `HTTP 401` | wrong API key |
+| Beats sent = 0, status shows `HTTP 401` | wrong API key, or Cloudflare Access rejected the Service Token |
 | Status shows `HTTP 0 ConnectException` | server unreachable — beats are queued and flushed later (watch "queued") |
 | Nothing tracked while an app is open | that app isn't ticked in **Tracked apps** |
 | Stops overnight | battery optimisation still on, or the OEM killed it; check the app's status line |

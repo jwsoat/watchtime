@@ -12,7 +12,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py gdrive.py plex_poller.py home_assistant_poller.py ./
+COPY main.py gdrive.py plex_poller.py home_assistant_poller.py cf_access.py ./
 COPY static/ ./static/
 
 EXPOSE 8000

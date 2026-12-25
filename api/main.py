@@ -7,6 +7,7 @@ ungrouped totals are the wall-clock union, so a second tab, the embed player,
 or a retried flush does not stack. "Today" is midnight in the TZ environment
 variable, not UTC.
 """
+import hmac
 import io
 import json
 import os
@@ -29,6 +30,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+import cf_access
 
 API_KEY = os.environ["API_KEY"]
 DB_PATH = os.environ.get("DB_PATH", "/data/watchtime.db")
@@ -112,7 +115,13 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["*"],
+    allow_headers=[
+        "X-API-Key",
+        "Content-Type",
+        "CF-Access-Client-Id",
+        "CF-Access-Client-Secret",
+        "Cf-Access-Jwt-Assertion",
+    ],
 )
 
 
@@ -876,9 +885,26 @@ init_db()
 
 # ---------- Auth ----------
 
-def require_api_key(x_api_key: Optional[str] = Header(default=None)):
-    if x_api_key != API_KEY:
-        raise HTTPException(status_code=401, detail="bad api key")
+def _api_key_matches(provided: Optional[str]) -> bool:
+    if not provided:
+        return False
+    provided_b = provided.encode("utf-8")
+    expected_b = API_KEY.encode("utf-8")
+    if len(provided_b) != len(expected_b):
+        hmac.compare_digest(expected_b, expected_b)
+        return False
+    return hmac.compare_digest(provided_b, expected_b)
+
+
+def require_api_key(
+    request: Request,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    if _api_key_matches(x_api_key):
+        return
+    if cf_access.request_authenticated(request):
+        return
+    raise HTTPException(status_code=401, detail="bad api key")
 
 
 # ---------- Models ----------
@@ -982,6 +1008,19 @@ class OtherSiteIn(BaseModel):
 @app.get("/health")
 def health():
     return {"ok": True, "interval": HEARTBEAT_INTERVAL}
+
+
+@app.get("/auth/status")
+def auth_status(
+    request: Request,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    """Used by the dashboard to skip the API-key gate after Cloudflare Access login."""
+    if _api_key_matches(x_api_key):
+        return {"ok": True, "method": "api_key", "cf_access": cf_access.enabled()}
+    if cf_access.request_authenticated(request):
+        return {"ok": True, "method": "cloudflare_access", "cf_access": True}
+    raise HTTPException(status_code=401, detail="bad api key")
 
 
 _AVATAR_DIR = pathlib.Path(os.environ.get("DB_PATH", "/data/watchtime.db")).parent / "avatars"
@@ -3326,7 +3365,7 @@ def gdrive_status():
 
 @app.get("/settings/gdrive/connect")
 def gdrive_connect(request: Request, x_api_key: Optional[str] = Query(default=None, alias="x-api-key")):
-    if x_api_key != API_KEY:
+    if not _api_key_matches(x_api_key) and not cf_access.request_authenticated(request):
         raise HTTPException(401, "bad api key")
     if not gdrive.is_configured():
         raise HTTPException(400, "GDRIVE_CLIENT_ID and GDRIVE_CLIENT_SECRET env vars not set")

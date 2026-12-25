@@ -172,6 +172,22 @@
     </div>
 
     <div class="field">
+      <label for="cfAccessClientId">Cloudflare Access Client ID</label>
+      <input id="cfAccessClientId" type="text" placeholder="optional service token client id" autocomplete="off">
+    </div>
+
+    <div class="field">
+      <label for="cfAccessClientSecret">Cloudflare Access Client Secret</label>
+      <input id="cfAccessClientSecret" type="password" placeholder="optional service token secret" autocomplete="off">
+    </div>
+    <p class="hint">
+      Leave the Cloudflare Access fields empty unless the API sits behind
+      Cloudflare Access. When both are set, the extension sends them as
+      CF-Access-Client-Id and CF-Access-Client-Secret so heartbeats can pass
+      Access with a Service Token.
+    </p>
+
+    <div class="field">
       <label for="twitchUser">Twitch Username</label>
       <input id="twitchUser" type="text" placeholder="your login name">
     </div>
