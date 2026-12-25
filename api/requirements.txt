@@ -1,6 +1,6 @@
 fastapi==0.165.2
 uvicorn[standard]==0.56.0
 pydantic==2.14.4
-python-multipart==0.0.34
+python-multipart==0.0.37
 PyJWT==2.15.1
 cryptography==51.0.1
