@@ -37,7 +37,7 @@ async function api(path) {
   const url = state.user
     ? `${path}${path.includes("?") ? "&" : "?"}user=${encodeURIComponent(state.user)}`
     : path;
-  const res = await fetch(url, { headers: { "X-API-Key": state.apiKey } });
+  const res = await fetch(url, { headers: watchtimeApiHeaders(state.apiKey) });
   if (res.status === 401 || res.status === 403) {
     localStorage.removeItem(STORAGE_KEY);
     state.apiKey = null;
@@ -118,12 +118,7 @@ async function boot() {
   startPanels();
 }
 
-if (state.apiKey) {
-  hideGate();
-  boot();
-} else {
-  showGate();
-}
+watchtimeStartDashboard(state, hideGate, showGate, boot);
 
 // ---------- Panels ----------
 let tvDailyChart = null;
