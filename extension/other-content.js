@@ -7,6 +7,12 @@
 // Cross-origin embeds (a YouTube iframe on the page) are out of reach unless
 // that origin was opted in on its own.
 
+if (globalThis.__watchtimeOtherInstalled) {
+  // Already running in this document. A grant injects into open tabs, and a
+  // later sync must not start a second timer in the same isolated world.
+} else {
+globalThis.__watchtimeOtherInstalled = true;
+
 const HEARTBEAT_MS = 10 * 1000;
 const IDLE_THRESHOLD_MS = 5 * 60 * 1000;
 const MIN_WIDTH = 280;
@@ -261,3 +267,4 @@ function tick() {
 
 tickInterval = setInterval(tick, HEARTBEAT_MS);
 firstTick = setTimeout(tick, 5000);
+}
