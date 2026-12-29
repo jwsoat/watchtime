@@ -318,3 +318,74 @@ def test_delete_endpoint_404_for_unknown(client, auth_headers):
         headers=auth_headers,
     )
     assert res.status_code == 404
+
+
+# ---------- Twitch TV sensors (e.g. sensor.bedroom_tv_twitch) ----------
+
+def _tv_sensor(state="playing", **attrs):
+    base = {
+        "channel": "stableronaldo",
+        "title": "72 Hours in a white room",
+        "category": "Just Chatting",
+        "twitch_user": "autopilotfeed",
+        "device": "Bedroom TV",
+    }
+    base.update(attrs)
+    return {
+        "entity_id": "sensor.bedroom_tv_twitch",
+        "state": state,
+        "attributes": base,
+    }
+
+
+def test_twitch_tv_sensor_playing_becomes_twitch_heartbeat():
+    rows = home_assistant_poller._twitch_rows_from_states(_states(_tv_sensor()), now=2000)
+    assert rows == [(
+        2000, "stableronaldo", "Just Chatting", "72 Hours in a white room",
+        "active", 1, "ha:sensor.bedroom_tv_twitch", "autopilotfeed",
+    )]
+
+
+def test_twitch_tv_sensor_not_playing_records_nothing():
+    for state in ("idle", "paused", "unavailable", "unknown",
+                  "playing_unknown_channel", "off"):
+        assert home_assistant_poller._twitch_rows_from_states(
+            _states(_tv_sensor(state=state)), now=1) == []
+
+
+def test_twitch_tv_sensor_without_channel_records_nothing():
+    for channel in ("", "   ", None, "unknown", "unavailable"):
+        assert home_assistant_poller._twitch_rows_from_states(
+            _states(_tv_sensor(channel=channel)), now=1) == []
+
+
+def test_twitch_tv_sensor_channel_is_normalised():
+    rows = home_assistant_poller._twitch_rows_from_states(
+        _states(_tv_sensor(channel=" /StableRonaldo ")), now=1)
+    assert rows[0][1] == "stableronaldo"
+
+
+def test_other_sensors_and_youtube_players_are_ignored_by_twitch_rows():
+    payload = _states(
+        {"entity_id": "sensor.jwsoat_now_watching", "state": "playing",
+         "attributes": {"channel": "cinna"}},
+        {"entity_id": "media_player.jwsoat_tv", "state": "playing",
+         "attributes": {"app_name": "YouTube", "media_artist": "x", "media_title": "y"}},
+    )
+    assert home_assistant_poller._twitch_rows_from_states(payload, now=1) == []
+    # And the YouTube mapping ignores the Twitch sensor.
+    assert home_assistant_poller._rows_from_states(_states(_tv_sensor()), now=1) == []
+
+
+def test_twitch_rows_are_stored_in_heartbeats(db):
+    db.execute("DELETE FROM heartbeats")
+    db.commit()
+    rows = home_assistant_poller._twitch_rows_from_states(_states(_tv_sensor()), now=3000)
+    home_assistant_poller._insert_twitch(DB_PATH, rows)
+    stored = db.execute(
+        "SELECT ts, channel, category, title, state, client_id, twitch_user FROM heartbeats"
+    ).fetchall()
+    assert [tuple(r) for r in stored] == [(
+        3000, "stableronaldo", "Just Chatting", "72 Hours in a white room",
+        "active", "ha:sensor.bedroom_tv_twitch", "autopilotfeed",
+    )]
