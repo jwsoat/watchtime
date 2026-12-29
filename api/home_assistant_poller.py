@@ -8,6 +8,12 @@ from `media_title`, so a TV/Chromecast/Google Cast/Android TV/etc. session
 gets credited to the same YouTube channel dashboard as browser-tracked
 playback.
 
+Also records Twitch playback on TVs that Home Assistant exposes through a
+sensor entity (see _twitch_rows_from_states): state "playing",
+attributes.channel = the Twitch channel login. Those rows go into the
+Twitch heartbeats table with client_id "ha:<entity_id>", so TV viewing
+merges into the same creator totals as Twitch watched in the browser.
+
 Configured via the `home_assistant_config` row in the API DB (UI at
 /settings). When no config is stored, the loop sleeps without polling.
 """
@@ -234,6 +240,78 @@ def _rows_from_states(states, now: int, entity_users=None, resolver=None):
     return rows
 
 
+# Home Assistant sensor entities (maintained by HA automations) that report
+# Twitch playback on a TV. Entity state "playing" means Twitch is actively
+# playing; attributes.channel is the channel login.
+_TWITCH_SENSOR_PREFIX = "sensor."
+_TWITCH_SENSOR_MARKER = "_tv_twitch"
+
+
+def _twitch_rows_from_states(states, now: int):
+    """Build Twitch heartbeats rows from a /api/states payload.
+
+    A TV Twitch sensor is any sensor.* entity whose object id ends with
+    "_tv_twitch" or contains "_tv_twitch_" (e.g. sensor.bedroom_tv_twitch).
+    Home Assistant fills it from ADB checks of the TV. Only state "playing"
+    with a non-empty channel attribute produces a row; "unavailable",
+    "idle", "paused" and "playing_unknown_channel" produce nothing, so an
+    unreachable TV (ADB closed after a reboot) never records time.
+
+    attributes.twitch_user (optional) attributes the viewing to a Twitch
+    account, matching the browser extension's twitch_user. Title and
+    category attributes are stored when present."""
+    if not isinstance(states, list):
+        return []
+    rows = []
+    for entity in states:
+        if not isinstance(entity, dict):
+            continue
+        entity_id = entity.get("entity_id") or ""
+        if not entity_id.startswith(_TWITCH_SENSOR_PREFIX):
+            continue
+        object_id = entity_id[len(_TWITCH_SENSOR_PREFIX):]
+        if not (object_id.endswith(_TWITCH_SENSOR_MARKER)
+                or _TWITCH_SENSOR_MARKER + "_" in object_id):
+            continue
+        if (entity.get("state") or "").strip().lower() != "playing":
+            continue
+        attrs = entity.get("attributes") or {}
+        channel = attrs.get("channel")
+        if not isinstance(channel, str) or not channel.strip():
+            continue
+        channel = channel.strip().lower().lstrip("/")
+        if channel in ("unknown", "unavailable", "none", ""):
+            continue
+        title = attrs.get("title") or None
+        category = attrs.get("category") or None
+        twitch_user = attrs.get("twitch_user") or None
+        if isinstance(twitch_user, str):
+            twitch_user = twitch_user.strip().lower() or None
+        rows.append((
+            now, channel[:64],
+            category[:128] if isinstance(category, str) else None,
+            title[:512] if isinstance(title, str) else None,
+            "active", 1, ("ha:" + entity_id)[:64], twitch_user,
+        ))
+    return rows
+
+
+def _insert_twitch(db_path: str, rows):
+    if not rows:
+        return
+    conn = _connect(db_path)
+    try:
+        conn.executemany(
+            "INSERT INTO heartbeats "
+            "(ts, channel, category, title, state, tab_visible, client_id, twitch_user) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _insert(db_path: str, rows):
     if not rows:
         return
@@ -302,10 +380,12 @@ def _loop(db_path: str, interval: int):
                 entity_users = _read_entity_users(db_path)
                 api_key = _read_api_key(db_path)
                 resolver = _make_resolver(db_path, api_key) if api_key else None
+                now = int(time.time())
                 rows = _rows_from_states(
-                    payload, int(time.time()), entity_users, resolver
+                    payload, now, entity_users, resolver
                 )
                 _insert(db_path, rows)
+                _insert_twitch(db_path, _twitch_rows_from_states(payload, now))
             except Exception as err:  # noqa: BLE001 — keep the poller alive
                 print(f"[watchtime] home assistant poll failed: {err}")
         time.sleep(interval)

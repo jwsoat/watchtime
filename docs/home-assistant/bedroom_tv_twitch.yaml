@@ -1,0 +1,189 @@
+# Bedroom TV (Chromecast with Google TV, 192.168.1.70) Twitch tracking for Watchtime.
+#
+# The Watchtime server polls Home Assistant /api/states every heartbeat interval
+# (same mechanism as the YouTube TV tracking). It records one Twitch heartbeat
+# per poll while sensor.bedroom_tv_twitch is "playing" and attributes it to the
+# channel in that sensor's "channel" attribute, with client_id
+# "ha:sensor.bedroom_tv_twitch" and twitch_user from "twitch_user".
+#
+# Detection (via HA's Android Debug Bridge integration):
+#   * light check: top resumed activity + Twitch media session playback state
+#   * channel: uiautomator dump (slow, ~10 s) only when Twitch starts playing,
+#     when the channel is unknown, or every ~3 minutes while playing (to catch
+#     channel switches). If the player overlay is hidden and the dump has no
+#     channel, the last known channel is kept while Twitch keeps playing.
+#   * last known channel is cleared when Twitch stops being the foreground app.
+#   * If ADB is unavailable (e.g. port 5555 closed after a TV reboot) the sensor
+#     reports "unavailable" and nothing is recorded.
+
+input_text:
+  bedroom_tv_twitch_status:
+    name: Bedroom TV Twitch status
+    max: 32
+    initial: idle
+    icon: mdi:twitch
+  bedroom_tv_twitch_channel:
+    name: Bedroom TV Twitch channel
+    max: 64
+    icon: mdi:twitch
+  bedroom_tv_twitch_last_dump:
+    name: Bedroom TV Twitch last UI dump
+    max: 32
+    initial: "0"
+    icon: mdi:clock-outline
+  bedroom_tv_twitch_detail:
+    name: Bedroom TV Twitch detail
+    max: 255
+    icon: mdi:information-outline
+
+template:
+  - sensor:
+      - name: "Bedroom TV Twitch"
+        unique_id: bedroom_tv_twitch
+        icon: mdi:twitch
+        state: "{{ states('input_text.bedroom_tv_twitch_status') or 'idle' }}"
+        attributes:
+          channel: >-
+            {% set c = states('input_text.bedroom_tv_twitch_channel') | trim | lower %}
+            {{ c if c not in ['unknown', 'unavailable', 'none'] else '' }}
+          title: >-
+            {% set c = states('input_text.bedroom_tv_twitch_channel') | trim | lower %}
+            {{ state_attr('sensor.' ~ c, 'title') if c and states('sensor.' ~ c) not in ['unknown', 'unavailable'] else '' }}
+          category: >-
+            {% set c = states('input_text.bedroom_tv_twitch_channel') | trim | lower %}
+            {{ state_attr('sensor.' ~ c, 'game') if c and states('sensor.' ~ c) not in ['unknown', 'unavailable'] else '' }}
+          twitch_user: autopilotfeed
+          device: Bedroom TV
+          detail: "{{ states('input_text.bedroom_tv_twitch_detail') }}"
+          last_ui_dump: "{{ states('input_text.bedroom_tv_twitch_last_dump') }}"
+
+script:
+  bedroom_tv_twitch_poll:
+    alias: Bedroom TV Twitch poll
+    description: Check the Bedroom TV over ADB and update the Bedroom TV Twitch helpers.
+    mode: single
+    sequence:
+      - variables:
+          tv: media_player.android_tv_192_168_1_57
+      - action: androidtv.adb_command
+        target:
+          entity_id: media_player.android_tv_192_168_1_57
+        data:
+          command: >-
+            dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -2; echo ===MS; dumpsys media_session | grep -E '^ *package=|state=PlaybackState' ; echo ===PWR; dumpsys power | grep -E 'mWakefulness='
+        response_variable: light
+        continue_on_error: true
+      - variables:
+          resp: >-
+            {{ (light | default({}, true)).get(tv, {}).get('adb_response', '') if light is defined and light is mapping else '' }}
+          top_line: >-
+            {{ resp.split('===MS')[0] if '===MS' in resp else '' }}
+          ms_part: >-
+            {{ resp.split('===MS')[1].split('===PWR')[0] if '===MS' in resp else '' }}
+          fg_twitch: "{{ 'tv.twitch.android.app/' in top_line }}"
+          awake: "{{ 'mWakefulness=Awake' in resp }}"
+          tw_playing: >-
+            {%- set ns = namespace(seen=false, playing=false) -%}
+            {%- for line in ms_part.split('\n') -%}
+              {%- if 'package=' in line -%}
+                {%- set ns.seen = 'package=tv.twitch.android.app' in line -%}
+              {%- elif ns.seen and 'state=PlaybackState' in line and 'PLAYING(3)' in line -%}
+                {%- set ns.playing = true -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {{ ns.playing }}
+          prev_status: "{{ states('input_text.bedroom_tv_twitch_status') }}"
+          known_channel: >-
+            {% set c = states('input_text.bedroom_tv_twitch_channel') | trim | lower %}
+            {{ '' if c in ['unknown', 'unavailable', 'none'] else c }}
+          last_dump: "{{ states('input_text.bedroom_tv_twitch_last_dump') | int(0) }}"
+      - choose:
+          # ADB unavailable / no usable output
+          - conditions: "{{ '===MS' not in resp }}"
+            sequence:
+              - action: input_text.set_value
+                target: { entity_id: input_text.bedroom_tv_twitch_status }
+                data: { value: unavailable }
+              - action: input_text.set_value
+                target: { entity_id: input_text.bedroom_tv_twitch_detail }
+                data: { value: "ADB unavailable or no response ({{ now().strftime('%H:%M:%S') }})" }
+          # Twitch in foreground and playing
+          - conditions: "{{ fg_twitch | bool and tw_playing | bool and awake | bool }}"
+            sequence:
+              - variables:
+                  need_dump: >-
+                    {{ prev_status != 'playing' or known_channel == '' or (as_timestamp(now()) | int - last_dump) >= 180 }}
+              - if: "{{ need_dump }}"
+                then:
+                  - action: androidtv.adb_command
+                    target:
+                      entity_id: media_player.android_tv_192_168_1_57
+                    data:
+                      command: >-
+                        uiautomator dump /sdcard/wt_ui.xml >/dev/null 2>&1; grep -oE '(text|content-desc)="[^"]+"' /sdcard/wt_ui.xml
+                    response_variable: ui
+                    continue_on_error: true
+                  - variables:
+                      ui_resp: >-
+                        {{ (ui | default({}, true)).get(tv, {}).get('adb_response', '') if ui is defined and ui is mapping else '' }}
+                      ui_channel: >-
+                        {%- set a = ui_resp | regex_findall("Go to ([A-Za-z0-9_]{2,25})'s profile") -%}
+                        {%- set b = ui_resp | regex_findall('text="/([A-Za-z0-9_]{2,25})"') -%}
+                        {{ (a[0] if a else (b[0] if b else '')) | lower }}
+                  - action: input_text.set_value
+                    target: { entity_id: input_text.bedroom_tv_twitch_last_dump }
+                    data: { value: "{{ as_timestamp(now()) | int }}" }
+                  - if: "{{ ui_channel != '' }}"
+                    then:
+                      - action: input_text.set_value
+                        target: { entity_id: input_text.bedroom_tv_twitch_channel }
+                        data: { value: "{{ ui_channel }}" }
+                  - action: input_text.set_value
+                    target: { entity_id: input_text.bedroom_tv_twitch_detail }
+                    data: { value: "playing; ui dump {{ 'channel ' ~ ui_channel if ui_channel else 'no channel (kept ' ~ (known_channel or 'none') ~ ')' }} {{ now().strftime('%H:%M:%S') }}" }
+                else:
+                  - action: input_text.set_value
+                    target: { entity_id: input_text.bedroom_tv_twitch_detail }
+                    data: { value: "playing; kept {{ known_channel or 'none' }} {{ now().strftime('%H:%M:%S') }}" }
+              - action: input_text.set_value
+                target: { entity_id: input_text.bedroom_tv_twitch_status }
+                data:
+                  value: >-
+                    {{ 'playing' if (states('input_text.bedroom_tv_twitch_channel') | trim | lower) not in ['', 'unknown', 'unavailable', 'none'] else 'playing_unknown_channel' }}
+          # Twitch in foreground but not playing (paused / browsing / buffering)
+          - conditions: "{{ fg_twitch | bool }}"
+            sequence:
+              - action: input_text.set_value
+                target: { entity_id: input_text.bedroom_tv_twitch_status }
+                data: { value: paused }
+              - action: input_text.set_value
+                target: { entity_id: input_text.bedroom_tv_twitch_detail }
+                data: { value: "Twitch foreground, not playing{{ '' if awake else ', TV asleep' }} {{ now().strftime('%H:%M:%S') }}" }
+          # Something else on screen (or asleep): Twitch not being watched
+          - conditions: "{{ true }}"
+            sequence:
+              - action: input_text.set_value
+                target: { entity_id: input_text.bedroom_tv_twitch_status }
+                data: { value: idle }
+              - action: input_text.set_value
+                target: { entity_id: input_text.bedroom_tv_twitch_channel }
+                data: { value: "" }
+              - action: input_text.set_value
+                target: { entity_id: input_text.bedroom_tv_twitch_detail }
+                data:
+                  value: >-
+                    not Twitch: {{ (top_line.split(' u0 ')[1].split(' ')[0] if ' u0 ' in top_line else top_line) | trim }}{{ '' if awake else ' (asleep)' }} {{ now().strftime('%H:%M:%S') }}
+
+automation:
+  - id: bedroom_tv_twitch_watchtime_poll
+    alias: Bedroom TV Twitch watchtime poll
+    description: Poll the Bedroom TV every 30 s over ADB for Twitch playback and channel, for Watchtime.
+    triggers:
+      - trigger: time_pattern
+        seconds: "/30"
+      - trigger: homeassistant
+        event: start
+    conditions: []
+    actions:
+      - action: script.bedroom_tv_twitch_poll
+    mode: single
