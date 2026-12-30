@@ -1,8 +1,11 @@
 """
 Twitch Watch Time API
 Heartbeat-based watch time tracker. The browser extension POSTs heartbeats
-every N seconds while a Twitch video is playing; we store them and compute
-watch time as COUNT(heartbeats) * interval.
+every N seconds while a Twitch video is playing. Each distinct N-second
+bucket credits one interval. Per-channel figures dedupe inside that channel;
+ungrouped totals are the wall-clock union, so a second tab, the embed player,
+or a retried flush does not stack. "Today" is midnight in the TZ environment
+variable, not UTC.
 """
 import hmac
 import io
@@ -18,7 +21,9 @@ import time
 import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Header, HTTPException, Depends, Query, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
@@ -813,12 +818,43 @@ def _init_schema(conn):
         conn.commit()
 
 
+def _display_tz():
+    """Timezone for "today" and daily buckets. Reads TZ on each call so a
+    container that sets TZ=Pacific/Auckland is honored even when libc has no
+    zoneinfo (python:3.12-slim). Falls back to UTC, matching the README."""
+    name = (os.environ.get("TZ") or "UTC").strip() or "UTC"
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+def _watch_local_day(ts):
+    if ts is None:
+        return None
+    try:
+        ts_int = int(ts)
+    except (TypeError, ValueError):
+        return None
+    return datetime.fromtimestamp(ts_int, _display_tz()).date().isoformat()
+
+
+def _bucket_count_sql(ts_expr: str = "ts") -> str:
+    """One interval per distinct bucket. Packets that land in the same N
+    seconds — a second tab, player.twitch.tv beside the channel page, or a
+    flush that posted the batch twice — credit the channel once."""
+    interval = int(HEARTBEAT_INTERVAL) if int(HEARTBEAT_INTERVAL) > 0 else 10
+    return f"COUNT(DISTINCT CAST({ts_expr} / {interval} AS INTEGER))"
+
+
 def _configure_sqlite(conn):
     """WAL lets the API and the poller threads write together. busy_timeout
     is per connection, so every connection has to set it."""
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_MS}")
     conn.execute("PRAGMA foreign_keys=ON")
+    # Not deterministic: TZ can change between tests in one process.
+    conn.create_function("wt_local_day", 1, _watch_local_day)
     return conn
 
 
@@ -1383,7 +1419,7 @@ def yt_stats_playlists(
     user_sql, user_params = _yt_user_clause(user)
     with db() as conn:
         rows = conn.execute(f"""
-            SELECT playlist_id, COUNT(*) AS n
+            SELECT playlist_id, {_bucket_count_sql()} AS n
             FROM youtube_heartbeats
             WHERE ts >= ? AND playlist_id IS NOT NULL {state_filter} {user_sql}
             GROUP BY playlist_id
@@ -1424,7 +1460,7 @@ def yt_stats_daily(days: int = 30, user: Optional[str] = None):
     user_sql, user_params = _yt_user_clause(user)
     with db() as conn:
         rows = conn.execute(f"""
-            SELECT date(ts, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
+            SELECT wt_local_day(ts) AS day, {_bucket_count_sql()} AS n
             FROM youtube_heartbeats
             WHERE ts >= ? {user_sql}
             GROUP BY day ORDER BY day ASC
@@ -1449,7 +1485,7 @@ def yt_stats_videos(window: str = "today", user: Optional[str] = None):
     user_sql, user_params = _yt_user_clause(user)
     with db() as conn:
         rows = conn.execute(f"""
-            SELECT title, COUNT(*) AS n
+            SELECT title, {_bucket_count_sql()} AS n
             FROM youtube_heartbeats
             WHERE ts >= ? AND title IS NOT NULL {user_sql}
             GROUP BY title ORDER BY n DESC LIMIT 10
@@ -1515,7 +1551,7 @@ def media_stats_daily(platform: str, days: int = 30, user: Optional[str] = None)
     user_sql, user_params = _media_user_clause(user)
     with db() as conn:
         rows = conn.execute(f"""
-            SELECT date(ts, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
+            SELECT wt_local_day(ts) AS day, {_bucket_count_sql()} AS n
             FROM media_heartbeats
             WHERE platform = ? AND ts >= ? {user_sql}
             GROUP BY day ORDER BY day ASC
@@ -1542,7 +1578,7 @@ def media_stats_videos(platform: str, window: str = "today", user: Optional[str]
     user_sql, user_params = _media_user_clause(user)
     with db() as conn:
         rows = conn.execute(f"""
-            SELECT title, COUNT(*) AS n
+            SELECT title, {_bucket_count_sql()} AS n
             FROM media_heartbeats
             WHERE platform = ? AND ts >= ? AND title IS NOT NULL {user_sql}
             GROUP BY title ORDER BY n DESC LIMIT 10
@@ -1595,20 +1631,20 @@ def _other_sites_breakdown(since: int, include_passive: bool, user: Optional[str
     where = f"platform = 'other' AND ts >= ? {state_filter} {user_sql}"
     with db() as conn:
         site_rows = conn.execute(f"""
-            SELECT {_OTHER_SITE_EXPR} AS site, COUNT(*) AS n
+            SELECT {_OTHER_SITE_EXPR} AS site, {_bucket_count_sql()} AS n
             FROM media_heartbeats
             WHERE {where}
             GROUP BY {_OTHER_SITE_EXPR}
             ORDER BY n DESC
         """, params).fetchall()
         creator_rows = conn.execute(f"""
-            SELECT {_OTHER_SITE_EXPR} AS site, channel, COUNT(*) AS n
+            SELECT {_OTHER_SITE_EXPR} AS site, channel, {_bucket_count_sql()} AS n
             FROM media_heartbeats
             WHERE {where}
             GROUP BY {_OTHER_SITE_EXPR}, channel
         """, params).fetchall()
         title_rows = conn.execute(f"""
-            SELECT {_OTHER_SITE_EXPR} AS site, title, channel, COUNT(*) AS n
+            SELECT {_OTHER_SITE_EXPR} AS site, title, channel, {_bucket_count_sql()} AS n
             FROM media_heartbeats
             WHERE {where} AND title IS NOT NULL AND title != ''
             GROUP BY {_OTHER_SITE_EXPR}, title, channel
@@ -2295,8 +2331,8 @@ def stats_daily(days: int = 30, include_passive: bool = True, user: Optional[str
     with db() as conn:
         rows = conn.execute(f"""
             SELECT
-                date(ts, 'unixepoch', 'localtime') AS day,
-                COUNT(*) AS n
+                wt_local_day(ts) AS day,
+                {_bucket_count_sql()} AS n
             FROM heartbeats
             WHERE ts >= ? {state_filter} {user_sql}
             GROUP BY day
@@ -2322,7 +2358,7 @@ def stats_top_channel(window: str = "today", user: Optional[str] = None, platfor
         if platform == "youtube":
             yt_sql, yt_params = _yt_user_clause(user)
             rows = conn.execute(f"""
-                SELECT channel, COUNT(*) AS n
+                SELECT channel, {_bucket_count_sql()} AS n
                 FROM youtube_heartbeats
                 WHERE ts >= ? {yt_sql}
                 GROUP BY channel
@@ -2338,12 +2374,12 @@ def stats_top_channel(window: str = "today", user: Optional[str] = None, platfor
             # Top channel on either Twitch or YouTube (not the sum, and not
             # the other platforms) — same comparison as before, plus rollups.
             tw_rows = conn.execute(f"""
-                SELECT channel, COUNT(*) AS n FROM heartbeats
+                SELECT channel, {_bucket_count_sql()} AS n FROM heartbeats
                 WHERE ts >= ? {tw_sql}
                 GROUP BY channel
             """, (since, *tw_params)).fetchall()
             yt_rows = conn.execute(f"""
-                SELECT channel, COUNT(*) AS n FROM youtube_heartbeats
+                SELECT channel, {_bucket_count_sql()} AS n FROM youtube_heartbeats
                 WHERE ts >= ? {yt_sql}
                 GROUP BY channel
             """, (since, *yt_params)).fetchall()
@@ -2359,7 +2395,7 @@ def stats_top_channel(window: str = "today", user: Optional[str] = None, platfor
         # Default: twitch
         user_sql, user_params = _user_clause(user)
         rows = conn.execute(f"""
-            SELECT channel, COUNT(*) AS n
+            SELECT channel, {_bucket_count_sql()} AS n
             FROM heartbeats
             WHERE ts >= ? {user_sql}
             GROUP BY channel
@@ -2378,7 +2414,7 @@ def stats_total(window: str = "today", user: Optional[str] = None, platform: str
         if platform == "youtube":
             yt_sql, yt_params = _yt_user_clause(user)
             row = conn.execute(f"""
-                SELECT COUNT(*) AS n FROM youtube_heartbeats
+                SELECT {_bucket_count_sql()} AS n FROM youtube_heartbeats
                 WHERE ts >= ? {yt_sql}
             """, (since, *yt_params)).fetchone()
             n = row["n"] + _rollup_total(conn, "youtube_heartbeat_daily", since, True, user)
@@ -2388,11 +2424,11 @@ def stats_total(window: str = "today", user: Optional[str] = None, platform: str
             tw_sql, tw_params = _user_clause(tw_user)
             yt_sql, yt_params = _yt_user_clause(yt_user)
             tw_row = conn.execute(f"""
-                SELECT COUNT(*) AS n FROM heartbeats
+                SELECT {_bucket_count_sql()} AS n FROM heartbeats
                 WHERE ts >= ? {tw_sql}
             """, (since, *tw_params)).fetchone()
             yt_row = conn.execute(f"""
-                SELECT COUNT(*) AS n FROM youtube_heartbeats
+                SELECT {_bucket_count_sql()} AS n FROM youtube_heartbeats
                 WHERE ts >= ? {yt_sql}
             """, (since, *yt_params)).fetchone()
             tw_n = tw_row["n"] + _rollup_total(conn, "heartbeat_daily", since, True, tw_user)
@@ -2402,7 +2438,7 @@ def stats_total(window: str = "today", user: Optional[str] = None, platform: str
         # Default: twitch
         user_sql, user_params = _user_clause(user)
         row = conn.execute(f"""
-            SELECT COUNT(*) AS n FROM heartbeats
+            SELECT {_bucket_count_sql()} AS n FROM heartbeats
             WHERE ts >= ? {user_sql}
         """, (since, *user_params)).fetchone()
         n = row["n"] + _rollup_total(conn, "heartbeat_daily", since, True, user)
@@ -2516,7 +2552,7 @@ def stats_channel(channel: str, window: str = "today", user: Optional[str] = Non
         if platform == "youtube":
             yt_sql, yt_params = _yt_user_clause(user)
             row = conn.execute(f"""
-                SELECT COUNT(*) AS n FROM youtube_heartbeats
+                SELECT {_bucket_count_sql()} AS n FROM youtube_heartbeats
                 WHERE ts >= ? AND channel = ? {yt_sql}
             """, (since, channel, *yt_params)).fetchone()
             n = row["n"] + _rollup_channels(
@@ -2528,11 +2564,11 @@ def stats_channel(channel: str, window: str = "today", user: Optional[str] = Non
             tw_sql, tw_params = _user_clause(tw_user)
             yt_sql, yt_params = _yt_user_clause(yt_user)
             tw_row = conn.execute(f"""
-                SELECT COUNT(*) AS n FROM heartbeats
+                SELECT {_bucket_count_sql()} AS n FROM heartbeats
                 WHERE ts >= ? AND channel = ? {tw_sql}
             """, (since, channel, *tw_params)).fetchone()
             yt_row = conn.execute(f"""
-                SELECT COUNT(*) AS n FROM youtube_heartbeats
+                SELECT {_bucket_count_sql()} AS n FROM youtube_heartbeats
                 WHERE ts >= ? AND channel = ? {yt_sql}
             """, (since, channel, *yt_params)).fetchone()
             tw_n = tw_row["n"] + _rollup_channels(
@@ -2546,7 +2582,7 @@ def stats_channel(channel: str, window: str = "today", user: Optional[str] = Non
         # Default: twitch
         user_sql, user_params = _user_clause(user)
         row = conn.execute(f"""
-            SELECT COUNT(*) AS n FROM heartbeats
+            SELECT {_bucket_count_sql()} AS n FROM heartbeats
             WHERE ts >= ? AND channel = ? {user_sql}
         """, (since, channel, *user_params)).fetchone()
         n = row["n"] + _rollup_channels(
@@ -2626,7 +2662,7 @@ def merged_daily(days: int = 30, include_passive: bool = True, user: Optional[st
         users = _resolve_user_handles(conn, user)
         tw_sql, tw_params = _user_clause(users["twitch"])
         for r in conn.execute(f"""
-            SELECT date(ts, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
+            SELECT wt_local_day(ts) AS day, {_bucket_count_sql()} AS n
             FROM heartbeats WHERE ts >= ? {state_filter} {tw_sql} GROUP BY day
         """, (since, *tw_params)):
             day_map[r["day"]] = day_map.get(r["day"], 0) + r["n"]
@@ -2636,7 +2672,7 @@ def merged_daily(days: int = 30, include_passive: bool = True, user: Optional[st
             day_map[day] = day_map.get(day, 0) + n
         yt_sql, yt_params = _yt_user_clause(users["youtube"])
         for r in conn.execute(f"""
-            SELECT date(ts, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
+            SELECT wt_local_day(ts) AS day, {_bucket_count_sql()} AS n
             FROM youtube_heartbeats WHERE ts >= ? {state_filter} {yt_sql} GROUP BY day
         """, (since, *yt_params)):
             day_map[r["day"]] = day_map.get(r["day"], 0) + r["n"]
@@ -2647,7 +2683,7 @@ def merged_daily(days: int = 30, include_passive: bool = True, user: Optional[st
         for p in sorted(MEDIA_PLATFORMS):
             m_sql, m_params = _media_user_clause(users.get(p))
             for r in conn.execute(f"""
-                SELECT date(ts, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
+                SELECT wt_local_day(ts) AS day, {_bucket_count_sql()} AS n
                 FROM media_heartbeats WHERE platform = ? AND ts >= ?
                 {state_filter} {m_sql} GROUP BY day
             """, (p, since, *m_params)):
@@ -2717,7 +2753,7 @@ def stats_categories(window: str = "today", user: Optional[str] = None, platform
         else:
             user_sql, user_params = _user_clause(user)
         rows = conn.execute(f"""
-            SELECT category, COUNT(*) AS n
+            SELECT category, {_bucket_count_sql()} AS n
             FROM heartbeats
             WHERE ts >= ? AND category IS NOT NULL {user_sql}
             GROUP BY category
@@ -2880,7 +2916,7 @@ def _stats_since(since: int, include_passive: bool, user: Optional[str] = None):
     user_sql, user_params = _user_clause(user)
     with db() as conn:
         rows = conn.execute(f"""
-            SELECT channel, COUNT(*) AS n
+            SELECT channel, {_bucket_count_sql()} AS n
             FROM heartbeats
             WHERE ts >= ? {state_filter} {user_sql}
             GROUP BY channel
@@ -2909,18 +2945,16 @@ def _window_since(window: str) -> int:
 
 
 def _local_midnight() -> int:
-    """Unix ts of today's 00:00 in the server's local timezone."""
-    now = time.localtime()
-    midnight_struct = time.struct_time((
-        now.tm_year, now.tm_mon, now.tm_mday,
-        0, 0, 0, now.tm_wday, now.tm_yday, now.tm_isdst,
-    ))
-    return int(time.mktime(midnight_struct))
+    """Unix ts of today's 00:00 in TZ (default UTC)."""
+    tz = _display_tz()
+    moment = datetime.fromtimestamp(time.time(), tz)
+    midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(midnight.timestamp())
 
 
 def _day_start_local(day: str) -> int:
     year, month, day_n = (int(part) for part in day.split("-"))
-    return int(time.mktime((year, month, day_n, 0, 0, 0, 0, 0, -1)))
+    return int(datetime(year, month, day_n, tzinfo=_display_tz()).timestamp())
 
 
 def _retention_cutoff():
@@ -2945,12 +2979,12 @@ def prune_old_heartbeats():
         return {"enabled": False, "cutoff": None, "deleted": {}}
     deleted = {}
     with db() as conn:
-        rows = conn.execute("""
-            SELECT date(ts, 'unixepoch', 'localtime') AS day,
+        rows = conn.execute(f"""
+            SELECT wt_local_day(ts) AS day,
                    channel, state,
                    COALESCE(twitch_user, '') AS user_key,
                    COALESCE(category, '') AS category,
-                   COUNT(*) AS n
+                   {_bucket_count_sql()} AS n
             FROM heartbeats
             WHERE ts < ?
             GROUP BY day, channel, state, user_key, category
@@ -2972,11 +3006,11 @@ def prune_old_heartbeats():
             "DELETE FROM heartbeats WHERE ts < ?", (cutoff,)
         ).rowcount
 
-        rows = conn.execute("""
-            SELECT date(ts, 'unixepoch', 'localtime') AS day,
+        rows = conn.execute(f"""
+            SELECT wt_local_day(ts) AS day,
                    channel, state,
                    COALESCE(youtube_user, '') AS user_key,
-                   COUNT(*) AS n
+                   {_bucket_count_sql()} AS n
             FROM youtube_heartbeats
             WHERE ts < ?
             GROUP BY day, channel, state, user_key
@@ -2998,11 +3032,11 @@ def prune_old_heartbeats():
             "DELETE FROM youtube_heartbeats WHERE ts < ?", (cutoff,)
         ).rowcount
 
-        rows = conn.execute("""
-            SELECT date(ts, 'unixepoch', 'localtime') AS day,
+        rows = conn.execute(f"""
+            SELECT wt_local_day(ts) AS day,
                    platform, channel, state,
                    COALESCE(media_user, '') AS user_key,
-                   COUNT(*) AS n
+                   {_bucket_count_sql()} AS n
             FROM media_heartbeats
             WHERE ts < ?
             GROUP BY day, platform, channel, state, user_key
@@ -3038,7 +3072,7 @@ def _platform_channel_seconds(conn, since, users, include_passive=True):
     counts = {}
     tw_sql, tw_params = _user_clause(users.get("twitch"))
     for r in conn.execute(f"""
-        SELECT channel, COUNT(*) AS n FROM heartbeats
+        SELECT channel, {_bucket_count_sql()} AS n FROM heartbeats
         WHERE ts >= ? {state_filter} {tw_sql} GROUP BY channel
     """, (since, *tw_params)):
         counts[("twitch", r["channel"])] = r["n"]
@@ -3048,7 +3082,7 @@ def _platform_channel_seconds(conn, since, users, include_passive=True):
         counts[("twitch", channel)] = counts.get(("twitch", channel), 0) + n
     yt_sql, yt_params = _yt_user_clause(users.get("youtube"))
     for r in conn.execute(f"""
-        SELECT channel, COUNT(*) AS n FROM youtube_heartbeats
+        SELECT channel, {_bucket_count_sql()} AS n FROM youtube_heartbeats
         WHERE ts >= ? {state_filter} {yt_sql} GROUP BY channel
     """, (since, *yt_params)):
         counts[("youtube", r["channel"])] = r["n"]
@@ -3059,7 +3093,7 @@ def _platform_channel_seconds(conn, since, users, include_passive=True):
     for p in sorted(MEDIA_PLATFORMS):
         m_sql, m_params = _media_user_clause(users.get(p))
         for r in conn.execute(f"""
-            SELECT channel, COUNT(*) AS n FROM media_heartbeats
+            SELECT channel, {_bucket_count_sql()} AS n FROM media_heartbeats
             WHERE platform = ? AND ts >= ? {state_filter} {m_sql} GROUP BY channel
         """, (p, since, *m_params)):
             counts[(p, r["channel"])] = r["n"]
@@ -3104,7 +3138,7 @@ def _media_stats_since(platform: str, since: int, include_passive: bool, user: O
     user_sql, user_params = _media_user_clause(user)
     with db() as conn:
         rows = conn.execute(f"""
-            SELECT channel, COUNT(*) AS n
+            SELECT channel, {_bucket_count_sql()} AS n
             FROM media_heartbeats
             WHERE platform = ? AND ts >= ? {state_filter} {user_sql}
             GROUP BY channel
@@ -3167,7 +3201,7 @@ def _yt_stats_since(since: int, include_passive: bool, user: Optional[str] = Non
     user_sql, user_params = _yt_user_clause(user)
     with db() as conn:
         rows = conn.execute(f"""
-            SELECT channel, COUNT(*) AS n
+            SELECT channel, {_bucket_count_sql()} AS n
             FROM youtube_heartbeats
             WHERE ts >= ? {state_filter} {user_sql}
             GROUP BY channel

@@ -45,7 +45,8 @@ def test_prune_keeps_dashboard_totals(client, auth_headers, db, monkeypatch):
     now = int(time.time())
     old = now - 400 * 86400
     insert_heartbeat(db, ts=old, channel="ancient", category="Just Chatting")
-    insert_heartbeat(db, ts=old + 5, channel="ancient", category="Just Chatting")
+    # A full interval later, so this is a second bucket rather than a duplicate packet.
+    insert_heartbeat(db, ts=old + 10, channel="ancient", category="Just Chatting")
     insert_heartbeat(db, ts=now - 5, channel="ancient", category="Just Chatting")
     insert_youtube_heartbeat(db, ts=old, channel="oldyt")
     insert_youtube_heartbeat(db, ts=now - 5, channel="oldyt")

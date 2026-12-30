@@ -29,7 +29,7 @@ Heartbeats buffer in `chrome.storage.local` and flush to the API about every 30 
 If the API is unreachable, they accumulate locally (up to 5000) and flush on
 next success.
 
-Watch time = `count(heartbeats) * interval`. No session-stitching needed.
+Watch time is one interval per distinct 10-second bucket. A second tab, the embed player, or a duplicate flush in that same bucket does not add time. The headline total is wall-clock coverage; each channel still keeps its own time. "Today" starts at midnight in `TZ`.
 
 ## Dashboard
 
@@ -328,14 +328,14 @@ docker exec twitch-watch-api sh -c \
 | `CF_ACCESS_TEAM_DOMAIN` | No | — | Cloudflare Access team domain, e.g. `https://jwsoat.cloudflareaccess.com` or `jwsoat.cloudflareaccess.com`. Set together with `CF_ACCESS_AUD` to verify Access JWTs |
 | `CF_ACCESS_AUD` | No | — | Access application Audience (AUD) tag. Read from the environment on every request. Recreating the Access app issues a new tag |
 | `DB_PATH` | No | `/data/watchtime.db` | SQLite database path |
-| `HEARTBEAT_INTERVAL_SECONDS` | No | `10` | Heartbeat-to-seconds multiplier. Matches the extension and Android clients, which send a beat every 10 seconds |
+| `HEARTBEAT_INTERVAL_SECONDS` | No | `10` | Length of one watch-time bucket. Clients send about one packet per bucket; overlapping packets in the same bucket count once |
 | `HEARTBEAT_RAW_RETENTION_DAYS` | No | `0` | Days of raw heartbeats to keep. `0` disables pruning. Older rows are rolled into daily summaries first, so channel, daily, and all-time totals stay accurate. Video and playlist rankings only cover the raw rows still kept |
 | `GDRIVE_CLIENT_ID` | No | — | Google OAuth client ID (for Drive backup) |
 | `GDRIVE_CLIENT_SECRET` | No | — | Google OAuth client secret |
 | `PLEX_BASE_URL` | No | — | Plex Media Server URL, e.g. `http://192.168.1.10:32400` (enables Plex poller) |
 | `PLEX_TOKEN` | No | — | Plex auth token ([how to find it](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/)) |
 | `PLEX_CHANNEL_FROM_STUDIO` | No | `false` | Use the Plex item's `studio` field as the channel/author (falls back to show title when empty) |
-| `TZ` | No | `UTC` | Timezone for "today" calculations |
+| `TZ` | No | `UTC` | Timezone for "today" and daily buckets. The API image installs tzdata so this is applied (`Pacific/Auckland` in docker-compose). A slim image without tzdata ignores `TZ` and stays on UTC |
 
 ### Cloudflare Access
 
