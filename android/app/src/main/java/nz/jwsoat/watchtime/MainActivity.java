@@ -74,6 +74,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        View content = buildUi();
+        // setContentView() installs DecorView; PhoneWindow.getInsetsController()
+        // needs that view to exist.
+        setContentView(content);
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController controller = getWindow().getInsetsController();
             if (controller != null) {
@@ -84,8 +88,6 @@ public class MainActivity extends Activity {
                                 | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
             }
         }
-        View content = buildUi();
-        setContentView(content);
         if (Build.VERSION.SDK_INT >= 20) content.requestApplyInsets();
         loadSettings();
         applyProvisioningIntent(getIntent());
