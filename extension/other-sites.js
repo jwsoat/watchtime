@@ -56,3 +56,31 @@ function otherSiteScriptId(domain) {
   const slug = domain.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   return ("other-site-" + slug).slice(0, 80);
 }
+
+// Some opt-in sites play video in a cross-origin iframe on a player host.
+// Trilogy (Vimeo OTT) embeds https://embed.vhx.tv/videos/..., and the <video>
+// element lives inside that frame, so the site's own permission is not enough:
+// the player host needs access too, and the frame credits the embedding site.
+const OTHER_PLAYER_HOSTS = {
+  "trilogyplus.com": ["embed.vhx.tv"],
+};
+
+function otherPlayerHosts(domain) {
+  for (const [site, hosts] of Object.entries(OTHER_PLAYER_HOSTS)) {
+    if (domain === site || domain.endsWith("." + site)) return hosts.slice();
+  }
+  return [];
+}
+
+function otherPlayerOrigins(domain) {
+  const out = [];
+  for (const host of otherPlayerHosts(domain)) {
+    out.push(`https://${host}/*`, `https://*.${host}/*`);
+  }
+  return out;
+}
+
+// What Add / Grant access asks Chrome for: the site, plus its player hosts.
+function otherSitePermissionOrigins(domain) {
+  return otherSiteOrigins(domain).concat(otherPlayerOrigins(domain));
+}

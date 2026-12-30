@@ -137,24 +137,69 @@ async function otherApi(method, path, body) {
   }
 }
 
-async function ensureOtherScript(domain) {
-  const id = otherSiteScriptId(domain);
+const OTHER_SCRIPT_FILES = ["other-sites.js", "other-content.js"];
+
+async function grantedPlayerOrigins(domain) {
+  const origins = otherPlayerOrigins(domain);
+  if (!origins.length) return [];
   try {
-    const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [id] });
-    if (existing && existing.length) return;
-  } catch (err) {}
-  await registerOtherScript(domain);
+    return (await chrome.permissions.contains({ origins })) ? origins : [];
+  } catch (err) {
+    return [];
+  }
 }
 
-async function registerOtherScript(domain) {
+// Registers the detector for the site, and for its player hosts (for example
+// embed.vhx.tv for trilogyplus.com) once Chrome has granted those too.
+// Re-registers when the wanted match list differs from what is registered,
+// and injects into tabs that are already open when that happens.
+async function ensureOtherScript(domain) {
+  const id = otherSiteScriptId(domain);
+  const matches = otherSiteOrigins(domain).concat(await grantedPlayerOrigins(domain));
+  let existing = null;
+  try {
+    const found = await chrome.scripting.getRegisteredContentScripts({ ids: [id] });
+    existing = found && found.length ? found[0] : null;
+  } catch (err) {}
+  if (existing) {
+    const key = (m, js) => (m || []).slice().sort().join(" ") + "|" + (js || []).join(",");
+    if (key(existing.matches, existing.js) === key(matches, OTHER_SCRIPT_FILES)) return;
+  }
+  await registerOtherScript(domain, matches);
+  await injectOpenTabs(domain, matches);
+}
+
+async function injectOpenTabs(domain, matches) {
+  // Registered scripts only run on the next navigation, so tabs already open
+  // on the site (or showing its player) get the detector injected directly.
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: otherSiteOrigins(domain) });
+  } catch (err) {
+    return;
+  }
+  await Promise.all(tabs.map(async (tab) => {
+    if (tab.id == null) return;
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        files: ["other-sites.js", "other-content.js"],
+      });
+    } catch (err) {
+      console.warn("[watchtime] could not inject", domain, err && err.message);
+    }
+  }));
+}
+
+async function registerOtherScript(domain, matches) {
   const id = otherSiteScriptId(domain);
   try {
     await chrome.scripting.unregisterContentScripts({ ids: [id] });
   } catch (err) {}
   const spec = {
     id,
-    matches: otherSiteOrigins(domain),
-    js: ["other-content.js"],
+    matches: matches || otherSiteOrigins(domain),
+    js: OTHER_SCRIPT_FILES.slice(),
     runAt: "document_idle",
     allFrames: true,
     persistAcrossSessions: true,
@@ -171,6 +216,20 @@ async function dropOtherSite(domain) {
   try {
     await chrome.permissions.remove({ origins: otherSiteOrigins(domain) });
   } catch (err) {}
+  // Drop player-host access too, unless another tracked site still uses it.
+  const players = otherPlayerOrigins(domain);
+  if (players.length) {
+    try {
+      const { sites } = await loadOtherSiteState();
+      const stillUsed = new Set();
+      for (const entry of sites) {
+        if (entry.domain === domain) continue;
+        for (const origin of otherPlayerOrigins(entry.domain)) stillUsed.add(origin);
+      }
+      const unused = players.filter((origin) => !stillUsed.has(origin));
+      if (unused.length) await chrome.permissions.remove({ origins: unused });
+    } catch (err) {}
+  }
   try {
     await chrome.scripting.unregisterContentScripts({ ids: [otherSiteScriptId(domain)] });
   } catch (err) {}
@@ -257,7 +316,13 @@ async function syncOtherSites() {
         .filter((domain) => !tracked.has(domain) && !pendingDelete.includes(domain));
     }
   }
-  return { tracked: sites.map((s) => s.domain), pending };
+  const needsPlayer = [];
+  for (const entry of sites) {
+    if (otherPlayerOrigins(entry.domain).length && !(await grantedPlayerOrigins(entry.domain)).length) {
+      needsPlayer.push(entry.domain);
+    }
+  }
+  return { tracked: sites.map((s) => s.domain), pending, needsPlayer };
 }
 
 async function rememberOtherSite(domain) {

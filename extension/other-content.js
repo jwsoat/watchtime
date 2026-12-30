@@ -1,3 +1,7 @@
+// Loaded twice in the same frame (registered script plus a direct injection
+// into an already-open tab) would double-count, so run only once per frame.
+if (!globalThis.__watchtimeOtherLoaded) {
+globalThis.__watchtimeOtherLoaded = true;
 // Generic watch-time detector for opt-in sites (Nebula, Trilogy, …).
 // Injected only after Chrome grants that site's host permission.
 // One heartbeat per qualifying <video> in this document, including open
@@ -28,16 +32,73 @@ function clip(value, max) {
   return text.slice(0, max);
 }
 
-function siteDomain() {
-  let host;
-  try {
-    host = window.top.location.hostname;
-  } catch (e) {
-    host = location.hostname;
-  }
+function cleanHost(host) {
   host = String(host || "").toLowerCase().replace(/\.$/, "");
   if (host.startsWith("www.")) host = host.slice(4);
   return host;
+}
+
+// Host of the top-level page. A cross-origin player frame (embed.vhx.tv on
+// trilogyplus.com) cannot read top.location, but Chrome exposes the ancestor
+// origins, outermost last.
+function topHost() {
+  try {
+    return cleanHost(window.top.location.hostname);
+  } catch (e) {}
+  try {
+    const ancestors = location.ancestorOrigins;
+    if (ancestors && ancestors.length) {
+      return cleanHost(new URL(ancestors[ancestors.length - 1]).hostname);
+    }
+  } catch (e) {}
+  return "";
+}
+
+function siteDomain() {
+  const own = cleanHost(location.hostname);
+  let readable = null;
+  try {
+    readable = cleanHost(window.top.location.hostname);
+  } catch (e) {}
+  if (readable) return readable;
+  const top = topHost();
+  if (window.top !== window && top && typeof otherPlayerHosts === "function") {
+    // Inside a known player frame, credit the site that embedded it.
+    const players = otherPlayerHosts(top);
+    if (players.some((h) => own === h || own.endsWith("." + h))) return top;
+  }
+  // Any other cross-origin frame keeps reporting its own host, as before.
+  return own;
+}
+
+// A player host is shared by many sites. Only count playback embedded by a
+// site the user opted in, so other Vimeo OTT sites are not recorded.
+async function embeddedByTrackedSite(domain) {
+  if (window.top === window) return true;
+  const own = cleanHost(location.hostname);
+  if (typeof otherPlayerHosts !== "function") return true;
+  const players = otherPlayerHosts(domain);
+  const inPlayer = players.some((h) => own === h || own.endsWith("." + h));
+  if (!inPlayer) {
+    // Frame on a player host, but the embedding site is not the one it maps to.
+    const known = Object.values(typeof OTHER_PLAYER_HOSTS === "object" ? OTHER_PLAYER_HOSTS : {})
+      .flat();
+    return !known.some((h) => own === h || own.endsWith("." + h));
+  }
+  try {
+    const { otherSites = [] } = await chrome.storage.local.get("otherSites");
+    return otherSites.some((entry) => entry && entry.domain === domain);
+  } catch (e) {
+    return false;
+  }
+}
+
+function canReadTop() {
+  try {
+    return Boolean(window.top.document);
+  } catch (e) {
+    return false;
+  }
 }
 
 function pageDocument() {
@@ -53,6 +114,32 @@ function pagePath() {
   } catch (e) {
     return String(location.pathname || "/").slice(0, 128);
   }
+}
+
+// Vimeo OTT player pages (embed.vhx.tv) carry the real video title and the
+// video's page URL on the embedding site in window.OTTData, written into an
+// inline <script>. Read it from the DOM text; the isolated world cannot see
+// the page's own variables.
+function ottData() {
+  if (canReadTop()) return null;
+  let scripts;
+  try {
+    scripts = document.querySelectorAll("script:not([src])");
+  } catch (e) {
+    return null;
+  }
+  for (const script of scripts) {
+    const text = script.textContent || "";
+    const at = text.indexOf("window.OTTData");
+    if (at === -1) continue;
+    const start = text.indexOf("{", at);
+    const end = text.lastIndexOf("}");
+    if (start === -1 || end <= start) continue;
+    try {
+      return JSON.parse(text.slice(start, end + 1));
+    } catch (e) {}
+  }
+  return null;
 }
 
 function metaContent(doc, name) {
@@ -225,18 +312,27 @@ function stopTicking() {
   if (firstTick) { clearTimeout(firstTick); firstTick = null; }
 }
 
-function tick() {
+async function tick() {
   if (!chrome.runtime?.id) { stopTicking(); return; }
   if (document.visibilityState !== "visible") return;
   if (!bestVideo()) return;
 
   const domain = siteDomain();
   if (!domain || domain.indexOf(".") === -1) return;
+  if (!(await embeddedByTrackedSite(domain))) return;
 
   const doc = pageDocument();
   const siteName = metaContent(doc, "og:site_name");
-  const creator = pickCreator(doc, domain);
-  const title = pickTitle(doc, siteName);
+  let creator = pickCreator(doc, domain);
+  let title = pickTitle(doc, siteName);
+  let path = pagePath();
+  const ott = ottData();
+  if (ott && ott.video) {
+    if (ott.video.title) title = clip(ott.video.title, 512);
+    try {
+      if (ott.video.url) path = String(new URL(ott.video.url).pathname || "/").slice(0, 128);
+    } catch (e) {}
+  }
   const idle = Date.now() - lastActivity > IDLE_THRESHOLD_MS;
 
   const heartbeat = {
@@ -244,7 +340,7 @@ function tick() {
     platform: "other",
     channel: creator || domain,
     title,
-    video_id: pagePath(),
+    video_id: path,
     state: idle ? "passive" : "active",
     tab_visible: true,
     media_user: null,
@@ -261,3 +357,5 @@ function tick() {
 
 tickInterval = setInterval(tick, HEARTBEAT_MS);
 firstTick = setTimeout(tick, 5000);
+
+}
