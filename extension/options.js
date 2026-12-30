@@ -53,6 +53,7 @@ function renderOtherSites(status) {
   root.replaceChildren();
   const tracked = status?.tracked || [];
   const pending = status?.pending || [];
+  const needsPlayer = status?.needsPlayer || [];
   if (!tracked.length && !pending.length) {
     root.textContent = "No sites yet.";
     return;
@@ -66,7 +67,18 @@ function renderOtherSites(status) {
     btn.type = "button";
     btn.textContent = "Remove";
     btn.addEventListener("click", () => removeOtherSite(domain));
-    row.append(name, btn);
+    row.append(name);
+    if (needsPlayer.includes(domain)) {
+      const tag = document.createElement("span");
+      tag.className = "pending-tag";
+      tag.textContent = "player " + otherPlayerHosts(domain).join(", ") + " needs permission";
+      const allow = document.createElement("button");
+      allow.type = "button";
+      allow.textContent = "Allow player";
+      allow.addEventListener("click", () => grantOtherSite(domain));
+      row.append(tag, allow);
+    }
+    row.append(btn);
     root.append(row);
   }
   for (const domain of pending) {
@@ -106,7 +118,7 @@ async function grantOtherSite(raw) {
   }
   let granted = false;
   try {
-    granted = await chrome.permissions.request({ origins: otherSiteOrigins(domain) });
+    granted = await chrome.permissions.request({ origins: otherSitePermissionOrigins(domain) });
   } catch (e) {
     setOtherStatus("Chrome did not show the permission prompt. Use the Add button on this page.", true);
     return;
@@ -117,7 +129,10 @@ async function grantOtherSite(raw) {
   }
   const status = await chrome.runtime.sendMessage({ type: "other-site-granted", domain });
   renderOtherSites(status);
-  setOtherStatus(`Tracking ${domain}.`);
+  const players = otherPlayerHosts(domain);
+  setOtherStatus(players.length
+    ? "Tracking " + domain + ". Its player runs on " + players.join(", ") + ", which is included in the permission."
+    : "Tracking " + domain + ".");
 }
 
 async function removeOtherSite(domain) {
